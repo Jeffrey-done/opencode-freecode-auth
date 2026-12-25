@@ -395,10 +395,12 @@ async function startCallbackServer(expectedState) {
 }
 
 // 设备码登录：适合 magpie 在服务器/VM、浏览器在另一台机器的场景
-function deviceMethod(version) {
+function deviceMethod(version, manual = false) {
   return {
     type: "oauth",
-    label: "使用设备码登录 freecode（推荐）",
+    label: manual
+      ? "设备码登录（复制链接，自己选浏览器/账号）"
+      : "使用设备码登录 freecode（推荐）",
     async authorize() {
       const dpopPrivateJwk = await generateDpopPrivateJwk()
       const res = await freecodeFetch(AUTH_ORIGIN, "/api/auth/device/code", {
@@ -418,8 +420,12 @@ function deviceMethod(version) {
       const deadline = Date.now() + Number(flow.expires_in || 600) * 1000
       return {
         url: flow.verification_uri_complete || flow.verification_uri,
-        instructions: `打开链接登录 freecode，并输入设备码 ${flow.user_code}。`,
+        instructions: manual
+          ? `复制上面的链接，到你想用的浏览器/账号里打开，确认设备码 ${flow.user_code} 后点 connect this computer。插件不会自动打开浏览器。`
+          : `打开链接登录 freecode，并输入设备码 ${flow.user_code}。`,
         method: "auto",
+        // opened: true = magpie 不要自动打开浏览器，用户自己复制链接选账号
+        ...(manual ? { opened: true } : {}),
         async callback() {
           try {
             for (;;) {
@@ -812,7 +818,7 @@ export const FreecodePlugin = async (_input, options) => {
 
     auth: {
       provider: PROVIDER,
-      methods: [deviceMethod(version), oauthMethod(version)],
+      methods: [deviceMethod(version), deviceMethod(version, true), oauthMethod(version)],
       refreshLead: 5 * 60 * 1000,
 
       async refresh(auth) {
@@ -845,13 +851,44 @@ export const FreecodePlugin = async (_input, options) => {
         }
       },
 
-      async usage(auth) {
+      async usage(getAuth) {
+        const auth = typeof getAuth === "function" ? await getAuth() : getAuth
         const token = authToken(auth)
-        if (!token) return { error: "尚未登录 freecode", windows: [] }
+        if (!token || !auth?.metadata?.dpopPrivateJwk)
+          return { error: "尚未登录 freecode", windows: [] }
+        const opts = { accessToken: token, dpopPrivateJwk: auth.metadata.dpopPrivateJwk, version }
+        const windows = []
+        try {
+          const res = await freecodeFetch(API_ORIGIN, "/api/workspace/usage", opts)
+          const j = await res.json().catch(() => null)
+          const today = j?.usage?.today
+          if (res.ok && today && Number.isFinite(today.usedRatio)) {
+            windows.push({
+              name: "每日免费额度",
+              used: Math.round(today.usedRatio * 10000) / 100,
+              resetsAt: today.resetsAt,
+              span: 86400,
+            })
+          }
+        } catch {}
+        try {
+          const res = await freecodeFetch(API_ORIGIN, "/api/workspace/funded-models", opts)
+          const j = await res.json().catch(() => null)
+          const promo = j?.promotion
+          if (res.ok && promo && Number.isFinite(promo.usedRatio)) {
+            windows.push({
+              name: `${promo.label || "Gemini Helium"} 促销额度`,
+              used: Math.round(promo.usedRatio * 10000) / 100,
+              aside: true,
+            })
+          }
+        } catch {}
+        if (!windows.length)
+          return { plan: "freecode free", error: "额度接口暂不可用，模型调用不受影响", windows }
         return {
           plan: "freecode free",
           user: auth?.metadata?.email || undefined,
-          windows: [],
+          windows,
         }
       },
 
@@ -931,4 +968,5 @@ export const _internal = {
   machineIdentityHeader,
   generateDpopPrivateJwk,
   dpopProof,
+  freecodeFetch,
 }
