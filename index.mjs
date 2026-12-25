@@ -1,0 +1,934 @@
+// opencode-freecode-auth — freecode provider plugin for magpie / OpenCode
+//
+// 协议逆向自 freecode Desktop 0.1.0-rc.2035（resources/app/local/runtime.mjs）：
+//
+//   登录  GET  https://auth.freecode.sh/api/auth/oauth2/authorize
+//              client_id=freecode-cli, PKCE S256, loopback /callback,
+//              scope=openid profile email offline_access freecode:inference,
+//              resource=https://api.freecode.sh
+//   换票  POST https://auth.freecode.sh/api/auth/oauth2/token
+//              form grant_type=authorization_code / refresh_token, 带 DPoP proof
+//   会话  GET  https://api.freecode.sh/api/auth/get-session
+//   推理  POST https://api.freecode.sh/api/workspace/inference/v1/messages
+//              Anthropic Messages 格式，Authorization: DPoP <access_token>，
+//              另带 DPoP proof、x-freecode-machine-identity（硬件指纹）、
+//              x-freecode-installation、客户端版本头、x-freecode-surface: desktop
+//
+// 插件把 magpie 网关收到的 OpenAI chat 请求翻成 Anthropic messages，
+// 上游 SSE 事件再翻回 OpenAI chat.completion.chunk。
+// 单账号自用；不轮换账号/设备，不转售。freecode 条款对绕过赞助卡有保留，
+// 使用风险见 README。
+
+import crypto from "node:crypto"
+import fs from "node:fs"
+import http from "node:http"
+import os from "node:os"
+import path from "node:path"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+
+const execFileAsync = promisify(execFile)
+
+const PROVIDER = "freecode"
+const AUTH_ORIGIN = "https://auth.freecode.sh"
+const API_ORIGIN = "https://api.freecode.sh"
+const CLIENT_ID = "freecode-cli"
+const TOKEN_PATH = "/api/auth/oauth2/token"
+const SESSION_PATH = "/api/auth/get-session"
+const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
+const DESKTOP_VERSION = "0.1.0-rc.2035"
+const LOGIN_TIMEOUT_MS = 300_000
+
+const BASE_MODELS = {
+  free: {
+    name: "DeepSeek 4.1 Flash 12-14 (freecode)",
+    limit: { context: 200_000, output: 32_768 },
+    tool_call: true,
+    reasoning: true,
+  },
+  "muse-ember": {
+    name: "Muse Ember 1.1 (freecode)",
+    limit: { context: 200_000, output: 32_768 },
+    tool_call: true,
+    reasoning: true,
+  },
+  "gemini-neon": {
+    name: "Gemini Helium (freecode)",
+    limit: { context: 200_000, output: 32_768 },
+    tool_call: true,
+    reasoning: true,
+  },
+}
+
+// ---------------------------------------------------------------- 工具
+
+function b64url(buf) {
+  return Buffer.from(buf).toString("base64url")
+}
+
+function sha256b64url(text) {
+  return crypto.createHash("sha256").update(text).digest("base64url")
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`)
+      .join(",")}}`
+  }
+  return JSON.stringify(value) ?? "null"
+}
+
+function authToken(auth) {
+  return auth?.key || auth?.access || ""
+}
+
+function errorResponse(status, text, code) {
+  let message = text
+  try {
+    const j = JSON.parse(text)
+    message = j?.error?.message || j?.message || j?.code || text
+    code = code || j?.code || j?.error?.type
+  } catch {}
+  return new Response(
+    JSON.stringify({ error: { message: String(message).slice(0, 1000), type: code || "freecode_error", code: code || null } }),
+    { status, headers: { "content-type": "application/json" } },
+  )
+}
+
+// ---------------------------------------------------------------- 客户端身份
+
+function clientHeaders(version = DESKTOP_VERSION) {
+  const platform = process.platform
+  const label =
+    platform === "darwin" ? "Free Code on macOS" : platform === "win32" ? "Free Code on Windows" : "Free Code on Linux"
+  const headers = {
+    "user-agent": `FreeCode/${version}`,
+    "x-freecode-version": version,
+    "x-freecode-platform": platform,
+    "x-freecode-architecture": process.arch,
+    "x-freecode-device-label": label,
+  }
+  try {
+    headers["x-freecode-timezone"] = Intl.DateTimeFormat().resolvedOptions().timeZone
+  } catch {}
+  return headers
+}
+
+// installation id 与桌面端共用同一文件，避免同一台机器出现两个设备身份
+function installationId() {
+  const root =
+    process.platform === "win32" && process.env.APPDATA
+      ? process.env.APPDATA
+      : path.join(os.homedir(), ".config")
+  const file = path.join(root, "freecode", "installation.json")
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8"))
+    if (/^h1_[0-9a-f]{64}$/.test(j?.installationId || "")) return j.installationId
+  } catch {}
+  const id = `h1_${crypto.createHash("sha256").update(crypto.randomUUID()).digest("hex")}`
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(file, JSON.stringify({ version: 1, installationId: id }), { mode: 0o600 })
+  } catch {}
+  return id
+}
+
+// ---------------------------------------------------------------- 机器指纹
+
+async function firstReadable(paths) {
+  for (const p of paths) {
+    try {
+      const v = fs.readFileSync(p, "utf8").trim()
+      if (v) return v
+    } catch {}
+  }
+  return ""
+}
+
+async function platformHardware() {
+  const empty = { machineId: "", system: { manufacturer: "", model: "", serial: "", uuid: "" }, distro: "" }
+  try {
+    if (process.platform === "linux") {
+      const [machineId, manufacturer, model, serial, uuid, osRelease] = await Promise.all([
+        firstReadable(["/etc/machine-id", "/var/lib/dbus/machine-id"]),
+        firstReadable(["/sys/class/dmi/id/sys_vendor"]),
+        firstReadable(["/sys/class/dmi/id/product_name"]),
+        firstReadable(["/sys/class/dmi/id/product_serial"]),
+        firstReadable(["/sys/class/dmi/id/product_uuid"]),
+        firstReadable(["/etc/os-release"]),
+      ])
+      const pretty = osRelease.match(/^PRETTY_NAME="?([^"\n]+)"?/m)?.[1] || ""
+      return { machineId, system: { manufacturer, model, serial, uuid }, distro: pretty }
+    }
+    if (process.platform === "darwin") {
+      const { stdout } = await execFileAsync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+        timeout: 5000,
+      })
+      const pick = (key) => stdout.match(new RegExp(`"${key}"\\s*=\\s*(?:<"([^"]+)">|"([^"]+)")`))?.slice(1).find(Boolean) || ""
+      const uuid = pick("IOPlatformUUID")
+      return {
+        machineId: uuid,
+        system: { manufacturer: pick("manufacturer") || "Apple Inc.", model: pick("model"), serial: pick("IOPlatformSerialNumber"), uuid },
+        distro: `macOS ${os.release()}`,
+      }
+    }
+    if (process.platform === "win32") {
+      const { stdout } = await execFileAsync(
+        "reg",
+        ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+        { timeout: 5000 },
+      )
+      const guid = stdout.match(/MachineGuid\s+REG_SZ\s+(\S+)/)?.[1] || ""
+      return { machineId: guid, system: { manufacturer: "", model: "", serial: "", uuid: guid }, distro: `Windows ${os.release()}` }
+    }
+  } catch {}
+  return empty
+}
+
+function componentHash(type, value) {
+  if (!value || value === "{}") return undefined
+  return sha256b64url(`freecode:machine-component:v1:${type}\0${value}`)
+}
+
+let machineIdentityCache = null
+async function machineIdentityHeader() {
+  if (machineIdentityCache) return machineIdentityCache
+  const hw = await platformHardware()
+  const cpus = os.cpus()
+  const macs = Object.values(os.networkInterfaces())
+    .flat()
+    .filter((e) => e && !e.internal && e.mac && e.mac !== "00:00:00:00:00:00")
+    .map((e) => e.mac.toLowerCase())
+    .sort()
+  const snapshot = {
+    machineId: hw.machineId,
+    system: hw.system,
+    cpu: { brand: cpus[0]?.model || "", cores: cpus.length },
+    os: { platform: process.platform, distro: hw.distro, arch: process.arch, hostname: os.hostname() },
+    network: { macAddresses: macs },
+  }
+  const quality = hw.machineId || hw.system.uuid ? "strong" : macs.length ? "medium" : "weak"
+  const components = {}
+  const put = (k, v) => {
+    if (v !== undefined) components[k] = v
+  }
+  put("os_machine", componentHash("os_machine", hw.machineId))
+  put("hardware_uuid", componentHash("hardware_uuid", hw.system.uuid))
+  put("hardware_serial", componentHash("hardware_serial", hw.system.serial))
+  put("hostname", componentHash("hostname", os.hostname()))
+  put(
+    "system_shape",
+    componentHash(
+      "system_shape",
+      stableJson({
+        manufacturer: hw.system.manufacturer,
+        model: hw.system.model,
+        cpu: snapshot.cpu,
+        platform: process.platform,
+        distro: hw.distro,
+        arch: process.arch,
+      }),
+    ),
+  )
+  if (macs.length) components.mac = macs.slice(0, 8).map((m) => componentHash("mac", m))
+  const payload = {
+    v: 1,
+    f: sha256b64url(`freecode:machine-fingerprint:v1\0${stableJson(snapshot)}`),
+    q: quality,
+    c: components,
+  }
+  machineIdentityCache = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")
+  return machineIdentityCache
+}
+
+async function identityHeaders(version) {
+  return {
+    ...clientHeaders(version),
+    "x-freecode-installation": installationId(),
+    "x-freecode-machine-identity": await machineIdentityHeader(),
+  }
+}
+
+// ---------------------------------------------------------------- DPoP
+
+async function generateDpopPrivateJwk() {
+  const pair = await crypto.webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ])
+  const jwk = await crypto.webcrypto.subtle.exportKey("jwk", pair.privateKey)
+  return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d }
+}
+
+async function dpopProof(privateJwk, method, url, accessToken) {
+  const header = b64url(
+    JSON.stringify({
+      typ: "dpop+jwt",
+      alg: "ES256",
+      jwk: { kty: privateJwk.kty, crv: privateJwk.crv, x: privateJwk.x, y: privateJwk.y },
+    }),
+  )
+  const payload = { htm: method.toUpperCase(), htu: url, iat: Math.floor(Date.now() / 1000), jti: crypto.randomUUID() }
+  if (accessToken) payload.ath = sha256b64url(accessToken)
+  const signingInput = `${header}.${b64url(JSON.stringify(payload))}`
+  const key = await crypto.webcrypto.subtle.importKey(
+    "jwk",
+    privateJwk,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  )
+  const sig = await crypto.webcrypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    new TextEncoder().encode(signingInput),
+  )
+  return `${signingInput}.${b64url(sig)}`
+}
+
+// 带身份头 + DPoP 的请求；accessToken 为空时只带 proof（换票用）
+async function freecodeFetch(origin, pathName, { method = "GET", form, body, accessToken, dpopPrivateJwk, headers, signal, version } = {}) {
+  const url = `${origin}${pathName}`
+  const finalHeaders = {
+    accept: "application/json",
+    ...(await identityHeaders(version)),
+    ...headers,
+  }
+  if (form) finalHeaders["content-type"] = "application/x-www-form-urlencoded"
+  if (body !== undefined) finalHeaders["content-type"] = "application/json"
+  if (accessToken) finalHeaders.authorization = `DPoP ${accessToken}`
+  if (dpopPrivateJwk) finalHeaders.dpop = await dpopProof(dpopPrivateJwk, method, url, accessToken)
+  return fetch(url, {
+    method,
+    headers: finalHeaders,
+    body: form ? new URLSearchParams(form).toString() : body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
+    redirect: "error",
+  })
+}
+
+async function tokenRequest(form, dpopPrivateJwk, version) {
+  const res = await freecodeFetch(AUTH_ORIGIN, TOKEN_PATH, { method: "POST", form, dpopPrivateJwk, version })
+  const j = await res.json().catch(() => null)
+  if (!res.ok || !j?.access_token) {
+    throw Object.assign(
+      new Error(j?.error_description || j?.error || `freecode 换票失败（HTTP ${res.status}）`),
+      { status: res.status },
+    )
+  }
+  return j
+}
+
+async function readSession(accessToken, dpopPrivateJwk, version) {
+  const res = await freecodeFetch(API_ORIGIN, SESSION_PATH, { accessToken, dpopPrivateJwk, version })
+  const j = await res.json().catch(() => null)
+  if (!res.ok || !j?.user) throw new Error(`freecode 会话校验失败（HTTP ${res.status}）`)
+  return j.user
+}
+
+// ---------------------------------------------------------------- 浏览器登录（PKCE）
+
+function makePkce() {
+  const verifier = b64url(crypto.randomBytes(32))
+  return { verifier, challenge: sha256b64url(verifier) }
+}
+
+function callbackPage(ok) {
+  const title = ok ? "已登录 freecode" : "登录失败"
+  const hint = ok ? "可以关掉这个页面，回到 magpie。" : "回到 magpie 再点一次登录。"
+  return (
+    `<!doctype html><meta charset="utf-8"><title>${title}</title>` +
+    `<body style="font-family:system-ui;padding:40px;background:#111;color:#f5f5f5">` +
+    `<h1 style="font-size:18px">${title}</h1><p style="opacity:.7">${hint}</p></body>`
+  )
+}
+
+async function startCallbackServer(expectedState) {
+  let settle
+  const result = new Promise((resolve) => {
+    settle = resolve
+  })
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1")
+    if (url.pathname !== "/callback") {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
+      res.end("Not found")
+      return
+    }
+    const code = url.searchParams.get("code")
+    const state = url.searchParams.get("state")
+    const error = url.searchParams.get("error_description") || url.searchParams.get("error")
+    const ok = Boolean(code) && state === expectedState
+    res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" })
+    res.end(callbackPage(ok))
+    settle?.(
+      ok
+        ? { ok: true, code }
+        : { ok: false, error: error || (state !== expectedState ? "state 不匹配" : "回调里没有 code") },
+    )
+    settle = null
+  })
+  await new Promise((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject)
+      resolve()
+    })
+  })
+  const { port } = server.address()
+  const timer = setTimeout(() => {
+    settle?.({ ok: false, error: "等待浏览器登录超时" })
+    settle = null
+  }, LOGIN_TIMEOUT_MS)
+  return {
+    redirectUri: `http://127.0.0.1:${port}/callback`,
+    waitForCode: () => result,
+    close: () =>
+      new Promise((resolve) => {
+        clearTimeout(timer)
+        server.close(() => resolve())
+      }),
+  }
+}
+
+// 设备码登录：适合 magpie 在服务器/VM、浏览器在另一台机器的场景
+function deviceMethod(version) {
+  return {
+    type: "oauth",
+    label: "使用设备码登录 freecode（推荐）",
+    async authorize() {
+      const dpopPrivateJwk = await generateDpopPrivateJwk()
+      const res = await freecodeFetch(AUTH_ORIGIN, "/api/auth/device/code", {
+        method: "POST",
+        body: {
+          client_id: CLIENT_ID,
+          scope: "openid profile email offline_access freecode:inference",
+          resource: API_ORIGIN,
+        },
+        version,
+      })
+      const flow = await res.json().catch(() => null)
+      if (!res.ok || !flow?.device_code || !flow?.user_code) {
+        return { type: "failed", error: `freecode 设备码申请失败（HTTP ${res.status}）` }
+      }
+      const intervalMs = Math.max(Number(flow.interval || 5), 1) * 1000
+      const deadline = Date.now() + Number(flow.expires_in || 600) * 1000
+      return {
+        url: flow.verification_uri_complete || flow.verification_uri,
+        instructions: `打开链接登录 freecode，并输入设备码 ${flow.user_code}。`,
+        method: "auto",
+        async callback() {
+          try {
+            for (;;) {
+              if (Date.now() > deadline) return { type: "failed", error: "设备码已过期，请重新登录" }
+              await new Promise((r) => setTimeout(r, intervalMs))
+              const poll = await freecodeFetch(AUTH_ORIGIN, TOKEN_PATH, {
+                method: "POST",
+                form: {
+                  grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+                  device_code: flow.device_code,
+                  client_id: CLIENT_ID,
+                },
+                dpopPrivateJwk,
+                version,
+              })
+              const tokens = await poll.json().catch(() => null)
+              if (poll.ok && tokens?.access_token) {
+                const user = await readSession(tokens.access_token, dpopPrivateJwk, version)
+                return {
+                  type: "success",
+                  access: tokens.access_token,
+                  refresh: tokens.refresh_token,
+                  expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
+                  accountId: user.email || user.id,
+                  metadata: {
+                    refreshToken: tokens.refresh_token,
+                    dpopPrivateJwk,
+                    email: user.email || "",
+                    userId: user.id || "",
+                  },
+                }
+              }
+              const code = tokens?.error
+              if (code === "authorization_pending" || code === "slow_down") continue
+              return { type: "failed", error: tokens?.error_description || code || `登录失败（HTTP ${poll.status}）` }
+            }
+          } catch (err) {
+            return { type: "failed", error: String(err?.message || err) }
+          }
+        },
+      }
+    },
+  }
+}
+
+function oauthMethod(version) {
+  return {
+    type: "oauth",
+    label: "使用浏览器登录 freecode（Google / GitHub）",
+    async authorize() {
+      const { verifier, challenge } = makePkce()
+      const state = b64url(crypto.randomBytes(32))
+      const dpopPrivateJwk = await generateDpopPrivateJwk()
+      const server = await startCallbackServer(state)
+      const url = new URL("/api/auth/oauth2/authorize", AUTH_ORIGIN)
+      url.search = new URLSearchParams({
+        client_id: CLIENT_ID,
+        response_type: "code",
+        redirect_uri: server.redirectUri,
+        state,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scope: "openid profile email offline_access freecode:inference",
+        resource: API_ORIGIN,
+      }).toString()
+      return {
+        url: url.toString(),
+        instructions: "在浏览器里完成 freecode 登录（Google 或 GitHub），结束后会自动回到 magpie。",
+        method: "auto",
+        async callback() {
+          try {
+            const r = await server.waitForCode()
+            if (!r.ok) return { type: "failed", error: r.error }
+            const tokens = await tokenRequest(
+              {
+                grant_type: "authorization_code",
+                client_id: CLIENT_ID,
+                code: r.code,
+                code_verifier: verifier,
+                redirect_uri: server.redirectUri,
+              },
+              dpopPrivateJwk,
+              version,
+            )
+            const user = await readSession(tokens.access_token, dpopPrivateJwk, version)
+            return {
+              type: "success",
+              access: tokens.access_token,
+              refresh: tokens.refresh_token,
+              expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
+              accountId: user.email || user.id,
+              metadata: {
+                refreshToken: tokens.refresh_token,
+                dpopPrivateJwk,
+                email: user.email || "",
+                userId: user.id || "",
+              },
+            }
+          } catch (err) {
+            return { type: "failed", error: String(err?.message || err) }
+          } finally {
+            await server.close()
+          }
+        },
+      }
+    },
+  }
+}
+
+// ---------------------------------------------------------------- OpenAI -> Anthropic
+
+function contentToAnthropic(content) {
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : []
+  if (!Array.isArray(content)) return []
+  const blocks = []
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue
+    if (part.type === "text" && part.text) blocks.push({ type: "text", text: part.text })
+    else if (part.type === "image_url" && part.image_url?.url) {
+      const url = part.image_url.url
+      const m = url.match(/^data:([^;]+);base64,(.*)$/s)
+      blocks.push(
+        m
+          ? { type: "image", source: { type: "base64", media_type: m[1], data: m[2] } }
+          : { type: "image", source: { type: "url", url } },
+      )
+    } else if (part.type === "input_image" && part.image_url) {
+      blocks.push({ type: "image", source: { type: "url", url: part.image_url } })
+    }
+  }
+  return blocks
+}
+
+function buildAnthropicBody(body) {
+  const systemParts = []
+  const messages = []
+  for (const msg of body.messages || []) {
+    if (!msg) continue
+    if (msg.role === "system" || msg.role === "developer") {
+      const text =
+        typeof msg.content === "string"
+          ? msg.content
+          : (msg.content || []).map((p) => p?.text || "").join("")
+      if (text) systemParts.push(text)
+      continue
+    }
+    if (msg.role === "tool" || msg.role === "function") {
+      const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "")
+      messages.push({
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: msg.tool_call_id || msg.name || "", content: text }],
+      })
+      continue
+    }
+    if (msg.role === "assistant") {
+      const blocks = contentToAnthropic(msg.content)
+      for (const call of msg.tool_calls || []) {
+        let input = {}
+        try {
+          input = JSON.parse(call.function?.arguments || "{}")
+        } catch {}
+        blocks.push({
+          type: "tool_use",
+          id: call.id || `call_${crypto.randomUUID().slice(0, 8)}`,
+          name: call.function?.name || "",
+          input,
+        })
+      }
+      if (blocks.length) messages.push({ role: "assistant", content: blocks })
+      continue
+    }
+    const blocks = contentToAnthropic(msg.content)
+    if (blocks.length) messages.push({ role: "user", content: blocks })
+  }
+  // Anthropic 要求 user/assistant 交替：合并相邻同角色
+  const merged = []
+  for (const m of messages) {
+    const last = merged[merged.length - 1]
+    if (last && last.role === m.role) last.content.push(...m.content)
+    else merged.push({ role: m.role, content: [...m.content] })
+  }
+  if (!merged.length || merged[0].role !== "user") {
+    merged.unshift({ role: "user", content: [{ type: "text", text: " " }] })
+  }
+
+  const out = {
+    model: BASE_MODELS[body.model] ? body.model : "free",
+    max_tokens: Math.min(Math.max(Number(body.max_tokens || body.max_completion_tokens || 8192), 1), 32_768),
+    stream: true,
+    messages: merged,
+  }
+  if (systemParts.length) out.system = systemParts.join("\n\n")
+  if (typeof body.temperature === "number") out.temperature = body.temperature
+  if (typeof body.top_p === "number") out.top_p = body.top_p
+  if (Array.isArray(body.stop) && body.stop.length) out.stop_sequences = body.stop
+  else if (typeof body.stop === "string") out.stop_sequences = [body.stop]
+
+  const tools = (body.tools || [])
+    .filter((t) => t?.function?.name)
+    .map((t) => ({
+      name: t.function.name,
+      description: t.function.description || "",
+      input_schema: t.function.parameters || { type: "object", properties: {} },
+    }))
+  if (tools.length) {
+    out.tools = tools
+    const tc = body.tool_choice
+    if (tc === "required") out.tool_choice = { type: "any" }
+    else if (tc && typeof tc === "object" && tc.function?.name)
+      out.tool_choice = { type: "tool", name: tc.function.name }
+    else if (tc !== "none") out.tool_choice = { type: "auto" }
+  }
+
+  const effort = body.reasoning_effort || body.reasoning?.effort
+  if (effort && effort !== "none") {
+    const budget = { low: 2048, medium: 8192, high: 16384, xhigh: 24576 }[effort] || 8192
+    out.thinking = { type: "enabled", budget_tokens: Math.min(budget, Math.max(out.max_tokens - 1024, 1024)) }
+    delete out.temperature
+    delete out.top_p
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- Anthropic SSE -> OpenAI
+
+function openaiChunk(model, delta, finishReason, usage) {
+  const chunk = {
+    id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, delta, finish_reason: finishReason || null }],
+  }
+  if (usage) chunk.usage = usage
+  return `data: ${JSON.stringify(chunk)}\n\n`
+}
+
+function mapStopReason(reason) {
+  if (reason === "tool_use") return "tool_calls"
+  if (reason === "max_tokens") return "length"
+  return "stop"
+}
+
+// 把上游 Anthropic SSE 流翻译成 OpenAI chunk 流；collect 时同时攒整包
+function translateStream(upstreamBody, model, collect) {
+  const enc = new TextEncoder()
+  const dec = new TextDecoder()
+  let buffer = ""
+  let inputTokens = 0
+  let outputTokens = 0
+  let stopReason = "end_turn"
+  const toolIndexByBlock = new Map()
+  let nextToolIndex = 0
+  const collected = collect ? { text: "", reasoning: "", toolCalls: [] } : null
+
+  return new ReadableStream({
+    async start(controller) {
+      const send = (s) => controller.enqueue(enc.encode(s))
+      send(openaiChunk(model, { role: "assistant", content: "" }))
+      const reader = upstreamBody.getReader()
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += dec.decode(value, { stream: true })
+          let idx
+          while ((idx = buffer.indexOf("\n\n")) >= 0) {
+            const rawEvent = buffer.slice(0, idx)
+            buffer = buffer.slice(idx + 2)
+            for (const line of rawEvent.split("\n")) {
+              if (!line.startsWith("data:")) continue
+              const data = line.slice(5).trim()
+              if (!data || data === "[DONE]") continue
+              let ev
+              try {
+                ev = JSON.parse(data)
+              } catch {
+                continue
+              }
+              if (ev.type === "message_start") {
+                inputTokens = ev.message?.usage?.input_tokens || 0
+              } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+                const toolIndex = nextToolIndex++
+                toolIndexByBlock.set(ev.index, toolIndex)
+                const call = {
+                  index: toolIndex,
+                  id: ev.content_block.id,
+                  type: "function",
+                  function: { name: ev.content_block.name, arguments: "" },
+                }
+                if (collected) collected.toolCalls.push({ ...call, function: { ...call.function } })
+                send(openaiChunk(model, { tool_calls: [call] }))
+              } else if (ev.type === "content_block_delta") {
+                const d = ev.delta || {}
+                if (d.type === "text_delta" && d.text) {
+                  if (collected) collected.text += d.text
+                  send(openaiChunk(model, { content: d.text }))
+                } else if (d.type === "thinking_delta" && d.thinking) {
+                  if (collected) collected.reasoning += d.thinking
+                  send(openaiChunk(model, { reasoning_content: d.thinking }))
+                } else if (d.type === "input_json_delta" && d.partial_json) {
+                  const toolIndex = toolIndexByBlock.get(ev.index) ?? 0
+                  if (collected?.toolCalls[toolIndex])
+                    collected.toolCalls[toolIndex].function.arguments += d.partial_json
+                  send(
+                    openaiChunk(model, {
+                      tool_calls: [{ index: toolIndex, function: { arguments: d.partial_json } }],
+                    }),
+                  )
+                }
+              } else if (ev.type === "message_delta") {
+                stopReason = ev.delta?.stop_reason || stopReason
+                outputTokens = ev.usage?.output_tokens ?? outputTokens
+              } else if (ev.type === "error") {
+                send(
+                  openaiChunk(model, {
+                    content: `\n[freecode error: ${ev.error?.message || ev.error?.type || "unknown"}]`,
+                  }),
+                )
+              }
+            }
+          }
+        }
+      } catch (err) {
+        send(openaiChunk(model, { content: `\n[freecode stream error: ${err?.message || err}]` }))
+      }
+      const usage = {
+        prompt_tokens: inputTokens,
+        completion_tokens: outputTokens,
+        total_tokens: inputTokens + outputTokens,
+      }
+      send(openaiChunk(model, {}, mapStopReason(stopReason), usage))
+      send("data: [DONE]\n\n")
+      if (collected) {
+        collected.usage = usage
+        collected.finishReason = mapStopReason(stopReason)
+        collect.resolve(collected)
+      }
+      controller.close()
+    },
+  })
+}
+
+async function collectCompletion(upstreamBody, model) {
+  let resolve
+  const done = new Promise((r) => {
+    resolve = r
+  })
+  const stream = translateStream(upstreamBody, model, { resolve })
+  const reader = stream.getReader()
+  for (;;) {
+    const { done: finished } = await reader.read()
+    if (finished) break
+  }
+  const c = await done
+  const message = { role: "assistant", content: c.text || null }
+  if (c.reasoning) message.reasoning_content = c.reasoning
+  if (c.toolCalls.length)
+    message.tool_calls = c.toolCalls.map(({ index, ...rest }) => ({
+      ...rest,
+      function: { name: rest.function.name, arguments: rest.function.arguments || "{}" },
+    }))
+  return new Response(
+    JSON.stringify({
+      id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`,
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, message, finish_reason: c.finishReason }],
+      usage: c.usage,
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  )
+}
+
+// ---------------------------------------------------------------- 插件
+
+export const FreecodePlugin = async (_input, options) => {
+  const version = options?.version || DESKTOP_VERSION
+  return {
+    config: async (cfg) => {
+      cfg.provider ??= {}
+      cfg.provider[PROVIDER] ??= {
+        name: "freecode",
+        npm: "@ai-sdk/openai-compatible",
+        api: API_ORIGIN,
+        models: { ...BASE_MODELS },
+      }
+    },
+
+    auth: {
+      provider: PROVIDER,
+      methods: [deviceMethod(version), oauthMethod(version)],
+      refreshLead: 5 * 60 * 1000,
+
+      async refresh(auth) {
+        const refreshToken = auth?.refreshToken || auth?.refresh || auth?.metadata?.refreshToken
+        const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
+        if (!refreshToken || !dpopPrivateJwk) {
+          throw Object.assign(new Error("会话里没有 refresh token 或 DPoP 密钥，请重新登录 freecode"), {
+            signIn: "expired",
+          })
+        }
+        let tokens
+        try {
+          tokens = await tokenRequest(
+            { grant_type: "refresh_token", refresh_token: refreshToken, client_id: CLIENT_ID },
+            dpopPrivateJwk,
+            version,
+          )
+        } catch (err) {
+          throw Object.assign(new Error(`freecode 拒绝了续期：${err.message}，请重新登录`), {
+            signIn: "expired",
+          })
+        }
+        const nextRefresh = tokens.refresh_token || refreshToken
+        return {
+          access: tokens.access_token,
+          key: tokens.access_token,
+          refresh: nextRefresh,
+          expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
+          metadata: { ...(auth.metadata || {}), refreshToken: nextRefresh, dpopPrivateJwk },
+        }
+      },
+
+      async usage(auth) {
+        const token = authToken(auth)
+        if (!token) return { error: "尚未登录 freecode", windows: [] }
+        return {
+          plan: "freecode free",
+          user: auth?.metadata?.email || undefined,
+          windows: [],
+        }
+      },
+
+      async loader(getAuth) {
+        const initial = await getAuth()
+        if (!authToken(initial)) return {}
+        const conversationId = crypto.randomUUID()
+        return {
+          baseURL: API_ORIGIN,
+          async fetch(_input, init) {
+            let body
+            try {
+              const raw =
+                typeof init?.body === "string"
+                  ? init.body
+                  : init?.body
+                    ? new TextDecoder().decode(init.body)
+                    : "{}"
+              body = JSON.parse(raw)
+            } catch {
+              return errorResponse(400, "请求体不是合法 JSON", "bad_request")
+            }
+            const auth = await getAuth()
+            const token = authToken(auth)
+            const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
+            if (!token || !dpopPrivateJwk)
+              return errorResponse(401, "缺少 freecode 会话，请重新登录", "sign_in_required")
+
+            const anthropicBody = buildAnthropicBody(body)
+            let res
+            try {
+              res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
+                method: "POST",
+                body: anthropicBody,
+                accessToken: token,
+                dpopPrivateJwk,
+                version,
+                signal: init?.signal,
+                headers: {
+                  accept: "text/event-stream",
+                  "x-freecode-surface": "desktop",
+                  "x-freecode-conversation": conversationId,
+                },
+              })
+            } catch (err) {
+              return errorResponse(502, `连不上 freecode: ${err?.message || err}`, "upstream_unreachable")
+            }
+            if (!res.ok) {
+              const text = await res.text().catch(() => "")
+              return errorResponse(res.status, text || `freecode HTTP ${res.status}`)
+            }
+            if (body.stream === false) return collectCompletion(res.body, anthropicBody.model)
+            return new Response(translateStream(res.body, anthropicBody.model), {
+              status: 200,
+              headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+            })
+          },
+        }
+      },
+    },
+
+    provider: {
+      id: PROVIDER,
+      async models(provider) {
+        return { ...provider.models, ...BASE_MODELS }
+      },
+    },
+  }
+}
+
+export default FreecodePlugin
+
+export const _internal = {
+  buildAnthropicBody,
+  contentToAnthropic,
+  translateStream,
+  machineIdentityHeader,
+  generateDpopPrivateJwk,
+  dpopProof,
+}

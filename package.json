@@ -1,0 +1,39 @@
+{
+  "description": "magpie/OpenCode provider plugin for freecode (freecode.sh): browser sign-in, funded models over the desktop inference surface",
+  "engines": {
+    "node": ">=18"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "login-once.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "freecode"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "maxConcurrency": 2
+  },
+  "main": "./index.mjs",
+  "name": "opencode-freecode-auth",
+  "type": "module",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jeffrey-done/opencode-freecode-auth.git"
+  },
+  "homepage": "https://github.com/Jeffrey-done/opencode-freecode-auth#readme",
+  "scripts": {
+    "test": "node test/translate.test.mjs"
+  }
+}
