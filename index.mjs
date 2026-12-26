@@ -42,7 +42,9 @@ const LOGIN_TIMEOUT_MS = 300_000
 const BASE_MODELS = {
   free: {
     name: "DeepSeek 4.1 Flash 12-14 (freecode)",
-    limit: { context: 200_000, output: 32_768 },
+    // 模型本身 1M 上下文；freecode 服务端实测接受 300K+ 输入（2026-12-27），
+    // 桌面端配置写的 200K 是保守值，插件按 1M 报
+    limit: { context: 1_000_000, output: 32_768 },
     tool_call: true,
     reasoning: true,
   },
