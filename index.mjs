@@ -858,31 +858,35 @@ export const FreecodePlugin = async (_input, options) => {
           return { error: "尚未登录 freecode", windows: [] }
         const opts = { accessToken: token, dpopPrivateJwk: auth.metadata.dpopPrivateJwk, version }
         const windows = []
-        try {
-          const res = await freecodeFetch(API_ORIGIN, "/api/workspace/usage", opts)
-          const j = await res.json().catch(() => null)
-          const today = j?.usage?.today
-          if (res.ok && today && Number.isFinite(today.usedRatio)) {
-            windows.push({
-              name: "每日免费额度",
-              used: Math.round(today.usedRatio * 10000) / 100,
-              resetsAt: today.resetsAt,
-              span: 86400,
-            })
-          }
-        } catch {}
-        try {
-          const res = await freecodeFetch(API_ORIGIN, "/api/workspace/funded-models", opts)
-          const j = await res.json().catch(() => null)
-          const promo = j?.promotion
-          if (res.ok && promo && Number.isFinite(promo.usedRatio)) {
-            windows.push({
-              name: `${promo.label || "Gemini Helium"} 促销额度`,
-              used: Math.round(promo.usedRatio * 10000) / 100,
-              aside: true,
-            })
-          }
-        } catch {}
+        // 并行 + 8 秒超时：magpie 额度刷新有 deadline，串行两请求容易超时
+        const get = async (pathName) => {
+          const res = await freecodeFetch(API_ORIGIN, pathName, {
+            ...opts,
+            signal: AbortSignal.timeout(8000),
+          })
+          return res.ok ? res.json().catch(() => null) : null
+        }
+        const [usageJ, modelsJ] = await Promise.allSettled([
+          get("/api/workspace/usage"),
+          get("/api/workspace/funded-models"),
+        ]).then((r) => r.map((x) => (x.status === "fulfilled" ? x.value : null)))
+        const today = usageJ?.usage?.today
+        if (today && Number.isFinite(today.usedRatio)) {
+          windows.push({
+            name: "每日免费额度",
+            used: Math.round(today.usedRatio * 10000) / 100,
+            resetsAt: today.resetsAt,
+            span: 86400,
+          })
+        }
+        const promo = modelsJ?.promotion
+        if (promo && Number.isFinite(promo.usedRatio)) {
+          windows.push({
+            name: `${promo.label || "Gemini Helium"} 促销额度`,
+            used: Math.round(promo.usedRatio * 10000) / 100,
+            aside: true,
+          })
+        }
         if (!windows.length)
           return { plan: "freecode free", error: "额度接口暂不可用，模型调用不受影响", windows }
         return {
