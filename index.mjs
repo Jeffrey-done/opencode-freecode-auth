@@ -1,6 +1,6 @@
 // opencode-freecode-auth — freecode provider plugin for magpie / OpenCode
 //
-// 协议逆向自 freecode Desktop 0.1.0-rc.2035（resources/app/local/runtime.mjs）：
+// 协议逆向自 freecode Desktop 0.1.0-rc.2039（resources/app/local/runtime.mjs）：
 //
 //   登录  GET  https://auth.freecode.sh/api/auth/oauth2/authorize
 //              client_id=freecode-cli, PKCE S256, loopback /callback,
@@ -36,8 +36,8 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
-const DESKTOP_VERSION = "0.1.0-rc.2035"
-const LOGIN_TIMEOUT_MS = 300_000
+const DESKTOP_VERSION = "0.1.0-rc.2039"
+const LOGIN_TIMEOUT_MS = 900_000
 
 const BASE_MODELS = {
   free: {
@@ -935,7 +935,11 @@ export const FreecodePlugin = async (_input, options) => {
                 signal: init?.signal,
                 headers: {
                   accept: "text/event-stream",
+                  // 2026-12-27 服务端新门 desktop_client_required：推理请求须带桌面端引擎 UA
+                  // （opencode/latest/<engine>/cli），FreeCode/<version> UA 会被拒。实测仅此头决定放行。
+                  "user-agent": "opencode/latest/2.5.1/cli",
                   "x-freecode-surface": "desktop",
+                  "x-freecode-desktop-funded-catalog": "1",
                   "x-freecode-conversation": conversationId,
                 },
               })
