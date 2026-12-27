@@ -9,7 +9,9 @@
   },
   "files": [
     "index.mjs",
-    "README.md"
+    "login-once.mjs",
+    "README.md",
+    "LICENSE"
   ],
   "keywords": [
     "opencode",
@@ -25,5 +27,13 @@
   "main": "./index.mjs",
   "name": "opencode-freecode-auth",
   "type": "module",
-  "version": "0.1.4"
+  "version": "0.1.4",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jeffrey-done/opencode-freecode-auth.git"
+  },
+  "homepage": "https://github.com/Jeffrey-done/opencode-freecode-auth#readme",
+  "scripts": {
+    "test": "node test/translate.test.mjs"
+  }
 }
