@@ -864,39 +864,124 @@ async function unwrapEnvelope(res) {
   if (!ct.includes("inference-progress") || !res.body) return res
   const reader = res.body.getReader()
   const dec = new TextDecoder()
+  const enc = new TextEncoder()
   let buffer = ""
   let inner = null
-  while (!inner) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += dec.decode(value, { stream: true })
-    let idx
-    while ((idx = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, idx).trim()
-      buffer = buffer.slice(idx + 1)
-      if (!line) continue
-      let j
-      try { j = JSON.parse(line) } catch { continue }
-      if (typeof j.status === "number") { inner = j; break }
-      // queued 行忽略
-    }
-  }
-  if (!inner) return new Response(buffer, { status: 502 })
-  const headers = new Headers(inner.headers || [])
-  const rest = new ReadableStream({
-    start(controller) {
-      if (buffer) controller.enqueue(new TextEncoder().encode(buffer))
-    },
-    async pull(controller) {
+  let streamEnded = false
+  const readUntilInner = (async () => {
+    while (!inner) {
       const { done, value } = await reader.read()
-      if (done) controller.close()
-      else controller.enqueue(value)
+      if (done) { streamEnded = true; break }
+      buffer += dec.decode(value, { stream: true })
+      let idx
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line) continue
+        let j
+        try { j = JSON.parse(line) } catch { continue }
+        if (typeof j.status === "number") { inner = j; break }
+        // queued 行忽略
+      }
+    }
+  })()
+  // 25 秒内拿到内层状态就走原有状态/重试逻辑；排队更久则先返回
+  // 流式响应持续保活，内层结果随后流入（错误转 SSE error 事件）。
+  const winner = await Promise.race([
+    readUntilInner.then(() => "inner"),
+    new Promise((r) => setTimeout(() => r("timeout"), 25_000)),
+  ])
+  if (winner === "inner") {
+    if (!inner) return new Response(buffer, { status: 502 })
+    const headers = new Headers(inner.headers || [])
+    const rest = new ReadableStream({
+      start(controller) {
+        if (buffer) controller.enqueue(enc.encode(buffer))
+      },
+      async pull(controller) {
+        const { done, value } = await reader.read()
+        if (done) controller.close()
+        else controller.enqueue(value)
+      },
+      cancel(reason) {
+        return reader.cancel(reason)
+      },
+    })
+    return new Response(rest, { status: inner.status, headers })
+  }
+  const keepaliveStream = new ReadableStream({
+    async start(controller) {
+      const timer = setInterval(() => {
+        try { controller.enqueue(enc.encode(": keepalive\n\n")) } catch {}
+      }, 15_000)
+      try {
+        await readUntilInner
+        clearInterval(timer)
+        if (!inner) {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: buffer || "freecode 信封流中断", type: "upstream_error" } })}\n\n`))
+          controller.close()
+          return
+        }
+        if (inner.status >= 400) {
+          let text = buffer
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            text += dec.decode(value, { stream: true })
+          }
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: text || `freecode HTTP ${inner.status}`, type: "upstream_error", code: inner.status } })}\n\n`))
+          controller.close()
+          return
+        }
+        if (buffer) controller.enqueue(enc.encode(buffer))
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          controller.enqueue(value)
+        }
+        controller.close()
+      } catch (err) {
+        clearInterval(timer)
+        try { controller.error(err) } catch {}
+      }
     },
     cancel(reason) {
       return reader.cancel(reason)
     },
   })
-  return new Response(rest, { status: inner.status, headers })
+  return new Response(keepaliveStream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+  })
+}
+
+// 流式保活：服务端思考期不下发任何事件（reasoning 不下发），长上下文
+// 思考可达数分钟，客户端 idle timeout 会掐断。空闲 20 秒发 SSE 注释。
+function withKeepalive(stream) {
+  const enc = new TextEncoder()
+  let timer = null
+  let controllerRef = null
+  const arm = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      try { controllerRef?.enqueue(enc.encode(": keepalive\n\n")) } catch {}
+      arm()
+    }, 20_000)
+    timer.unref?.()
+  }
+  return stream.pipeThrough(new TransformStream({
+    start(controller) {
+      controllerRef = controller
+      arm()
+    },
+    transform(chunk, controller) {
+      arm()
+      controller.enqueue(chunk)
+    },
+    flush() {
+      clearTimeout(timer)
+    },
+  }))
 }
 
 // ---------------------------------------------------------------- 版本自愈 / 队列 / 单飞
@@ -1253,7 +1338,7 @@ export const FreecodePlugin = async (_input, options) => {
                 finish()
               }
             }
-            const stream = translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u)).pipeThrough(
+            const stream = withKeepalive(translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u))).pipeThrough(
               new TransformStream({
                 flush() {
                   finish()
