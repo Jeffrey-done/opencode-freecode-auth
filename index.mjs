@@ -36,7 +36,11 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
-const DESKTOP_VERSION = "0.1.0-rc.2039"
+const DESKTOP_VERSION = "0.1.0-rc.2042"
+const ENGINE_VERSION = "2.5.1"
+const RELEASE_CHANNEL_URL = "https://releases.freecode.sh/native/desktop/channels/rc.json"
+const TURN_PATH = "/api/workspace/account-slots/turn"
+const MODELS_PATH = "/api/workspace/funded-models"
 const LOGIN_TIMEOUT_MS = 900_000
 
 const BASE_MODELS = {
@@ -803,10 +807,115 @@ async function collectCompletion(upstreamBody, model) {
   )
 }
 
+// ---------------------------------------------------------------- 版本自愈 / 队列 / 单飞
+// 桌面版迭代很快，写死版本号迟早被服务端新门（409 client_update_required /
+// 403 desktop_client_required）拦下。遇门时从官方 release channel 拉最新
+// clientVersion/engineVersion 并重试一次；成功缓存 6h、失败 30s、并发单飞。
+let versionState = { at: 0, ok: false, fresh: null, inflight: null }
+async function syncVersion() {
+  const ttl = versionState.ok ? 6 * 3600_000 : 30_000
+  if (versionState.at && Date.now() - versionState.at < ttl) return versionState.fresh
+  if (versionState.inflight) return versionState.inflight
+  const work = (async () => {
+    let fresh = null
+    try {
+      const res = await fetch(RELEASE_CHANNEL_URL, { signal: AbortSignal.timeout(8000) })
+      if (res.ok) {
+        const body = await res.json().catch(() => null)
+        if (typeof body?.manifest === "string") {
+          const decoded = JSON.parse(Buffer.from(body.manifest, "base64").toString("utf8"))
+          if (decoded?.version && decoded?.engineVersion)
+            fresh = { clientVersion: decoded.version, engineVersion: decoded.engineVersion }
+        }
+      }
+    } catch {}
+    versionState = { at: Date.now(), ok: !!fresh, fresh, inflight: null }
+    return fresh
+  })()
+  versionState.inflight = work
+  return work
+}
+
+// 本地并发队列：同一插件实例最多 2 路在途，其余排队（不直接报错），
+// 避免多会话突发撞上游账号级限速。
+function createQueue(limit) {
+  const waiting = []
+  let active = 0
+  const advance = () => {
+    while (active < limit && waiting.length) {
+      active++
+      waiting.shift()()
+    }
+  }
+  return (signal) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason)
+      const start = () => {
+        signal?.removeEventListener("abort", abort)
+        let released = false
+        resolve(() => {
+          if (released) return
+          released = true
+          active--
+          advance()
+        })
+      }
+      const abort = () => {
+        const i = waiting.indexOf(start)
+        if (i >= 0) waiting.splice(i, 1)
+        reject(signal.reason)
+      }
+      waiting.push(start)
+      signal?.addEventListener("abort", abort, { once: true })
+      advance()
+    })
+}
+
+// refresh token 一次性：并发续期合并成一次，避免重复消耗把会话续死。
+const refreshInflight = new Map()
+function refreshOnce(key, fn) {
+  if (refreshInflight.has(key)) return refreshInflight.get(key)
+  const work = fn().finally(() => refreshInflight.delete(key))
+  refreshInflight.set(key, work)
+  return work
+}
+
 // ---------------------------------------------------------------- 插件
 
 export const FreecodePlugin = async (_input, options) => {
-  const version = options?.version || DESKTOP_VERSION
+  let version = options?.version || DESKTOP_VERSION
+  let engineVersion = ENGINE_VERSION
+  const acquire = createQueue(2)
+
+  async function refreshImpl(auth) {
+    const refreshToken = auth?.refreshToken || auth?.refresh || auth?.metadata?.refreshToken
+    const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
+    if (!refreshToken || !dpopPrivateJwk) {
+      throw Object.assign(new Error("会话里没有 refresh token 或 DPoP 密钥，请重新登录 freecode"), {
+        signIn: "expired",
+      })
+    }
+    let tokens
+    try {
+      tokens = await tokenRequest(
+        { grant_type: "refresh_token", refresh_token: refreshToken, client_id: CLIENT_ID },
+        dpopPrivateJwk,
+        version,
+      )
+    } catch (err) {
+      throw Object.assign(new Error(`freecode 拒绝了续期：${err.message}，请重新登录`), {
+        signIn: "expired",
+      })
+    }
+    const nextRefresh = tokens.refresh_token || refreshToken
+    return {
+      access: tokens.access_token,
+      key: tokens.access_token,
+      refresh: nextRefresh,
+      expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
+      metadata: { ...(auth.metadata || {}), refreshToken: nextRefresh, dpopPrivateJwk },
+    }
+  }
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -825,32 +934,7 @@ export const FreecodePlugin = async (_input, options) => {
 
       async refresh(auth) {
         const refreshToken = auth?.refreshToken || auth?.refresh || auth?.metadata?.refreshToken
-        const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
-        if (!refreshToken || !dpopPrivateJwk) {
-          throw Object.assign(new Error("会话里没有 refresh token 或 DPoP 密钥，请重新登录 freecode"), {
-            signIn: "expired",
-          })
-        }
-        let tokens
-        try {
-          tokens = await tokenRequest(
-            { grant_type: "refresh_token", refresh_token: refreshToken, client_id: CLIENT_ID },
-            dpopPrivateJwk,
-            version,
-          )
-        } catch (err) {
-          throw Object.assign(new Error(`freecode 拒绝了续期：${err.message}，请重新登录`), {
-            signIn: "expired",
-          })
-        }
-        const nextRefresh = tokens.refresh_token || refreshToken
-        return {
-          access: tokens.access_token,
-          key: tokens.access_token,
-          refresh: nextRefresh,
-          expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
-          metadata: { ...(auth.metadata || {}), refreshToken: nextRefresh, dpopPrivateJwk },
-        }
+        return refreshToken ? refreshOnce(refreshToken, () => refreshImpl(auth)) : refreshImpl(auth)
       },
 
       async usage(getAuth) {
@@ -891,17 +975,21 @@ export const FreecodePlugin = async (_input, options) => {
         }
         if (!windows.length)
           return { plan: "freecode free", error: "额度接口暂不可用，模型调用不受影响", windows }
-        return {
+        const out = {
           plan: "freecode free",
           user: auth?.metadata?.email || undefined,
           windows,
         }
+        const daily = windows.find((w) => w.span === 86400)
+        if (daily && daily.used >= 90) out.warning = `每日免费额度已用 ${daily.used}%，接近上限`
+        return out
       },
 
       async loader(getAuth) {
         const initial = await getAuth()
         if (!authToken(initial)) return {}
         const conversationId = crypto.randomUUID()
+        const conversationCreatedAt = String(Date.now())
         return {
           baseURL: API_ORIGIN,
           async fetch(_input, init) {
@@ -917,56 +1005,158 @@ export const FreecodePlugin = async (_input, options) => {
             } catch {
               return errorResponse(400, "请求体不是合法 JSON", "bad_request")
             }
-            const auth = await getAuth()
-            const token = authToken(auth)
-            const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
-            if (!token || !dpopPrivateJwk)
+            let auth = await getAuth()
+            if (!authToken(auth) || !auth?.metadata?.dpopPrivateJwk)
               return errorResponse(401, "缺少 freecode 会话，请重新登录", "sign_in_required")
 
             const anthropicBody = buildAnthropicBody(body)
-            let res
-            // 账号级限速 429 model_rate_limited：服务端明示等待秒数，自动等+重试最多 3 次（带抖动）
-            // （2026-12-28 实测：多端共用同一账号时突发请求会撞限速，隔几秒重试即通）
-            for (let attempt = 0; ; attempt++) {
+            const turn = crypto.randomUUID()
+            let releaseQueue
             try {
-              res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
-                method: "POST",
-                body: anthropicBody,
-                accessToken: token,
-                dpopPrivateJwk,
-                version,
-                signal: init?.signal,
-                headers: {
-                  accept: "text/event-stream",
-                  // 2026-12-27 服务端新门 desktop_client_required：推理请求须带桌面端引擎 UA
-                  // （opencode/latest/<engine>/cli），FreeCode/<version> UA 会被拒。实测仅此头决定放行。
-                  "user-agent": "opencode/latest/2.5.1/cli",
-                  "x-freecode-surface": "desktop",
-                  "x-freecode-desktop-funded-catalog": "1",
-                  "x-freecode-conversation": conversationId,
-                },
-              })
-            } catch (err) {
-              return errorResponse(502, `连不上 freecode: ${err?.message || err}`, "upstream_unreachable")
+              releaseQueue = await acquire(init?.signal)
+            } catch {
+              return errorResponse(499, "请求已取消", "aborted")
             }
-            if (res.status === 429 && attempt < 3) {
-              const text = await res.clone().text().catch(() => "")
-              const m = text.match(/model_rate_limited/) && text.match(/Try again in (\d+) seconds?/)
-              if (m) {
-                const waitMs = Math.min(Number(m[1]) + 1, 45) * 1000 + Math.random() * 5000 * (attempt + 1) // 抖动防并发重试同刻再撞
-                await new Promise((r) => setTimeout(r, waitMs))
-                if (init?.signal?.aborted) return errorResponse(499, "请求已取消", "aborted")
-                continue
+            // 账号 turn 名额：与桌面端一致地登记/续期/归还，避免上游把
+            // 已结束的请求长期算作在途并发（借鉴 DaBinBinah/freecode-bridge）。
+            const notifyTurn = async (action) => {
+              try {
+                const r = await freecodeFetch(API_ORIGIN, TURN_PATH, {
+                  method: "POST",
+                  body: { turn, action },
+                  accessToken: authToken(auth),
+                  dpopPrivateJwk: auth.metadata.dpopPrivateJwk,
+                  version,
+                  signal: AbortSignal.timeout(5000),
+                  headers: { "x-freecode-surface": "desktop" },
+                })
+                await r.body?.cancel()
+              } catch {}
+            }
+            let turnTimer = null
+            let finished = false
+            const finish = () => {
+              if (finished) return
+              finished = true
+              if (turnTimer) clearInterval(turnTimer)
+              void notifyTurn("release")
+              releaseQueue()
+            }
+
+            let res
+            let healedVersion = false
+            let recovered401 = false
+            try {
+              for (let attempt = 0; ; attempt++) {
+                try {
+                  res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
+                    method: "POST",
+                    body: anthropicBody,
+                    accessToken: authToken(auth),
+                    dpopPrivateJwk: auth.metadata.dpopPrivateJwk,
+                    version,
+                    signal: init?.signal,
+                    headers: {
+                      accept: "text/event-stream",
+                      // 2026-12-27 服务端新门 desktop_client_required：推理请求须带桌面端引擎 UA
+                      // （opencode/latest/<engine>/cli），FreeCode/<version> UA 会被拒。实测仅此头决定放行。
+                      "user-agent": `opencode/latest/${engineVersion}/cli`,
+                      "x-freecode-surface": "desktop",
+                      "x-freecode-desktop-funded-catalog": "1",
+                      "x-freecode-conversation": conversationId,
+                      "x-freecode-conversation-created-at": conversationCreatedAt,
+                      "x-freecode-account-turn": turn,
+                    },
+                  })
+                } catch (err) {
+                  finish()
+                  return errorResponse(502, `连不上 freecode: ${err?.message || err}`, "upstream_unreachable")
+                }
+                if (res.ok) break
+                const text = await res.clone().text().catch(() => "")
+
+                // 版本门自愈：409 client_update_required / 403 desktop_client_required
+                // 时拉官方最新桌面版号，更新版本头后重试一次（借鉴 nircikt/magpie-freecode）。
+                if (
+                  !healedVersion &&
+                  ((res.status === 409 && text.includes("client_update_required")) ||
+                    (res.status === 403 && text.includes("desktop_client_required")))
+                ) {
+                  healedVersion = true
+                  const fresh = await syncVersion().catch(() => null)
+                  if (fresh && (fresh.clientVersion !== version || fresh.engineVersion !== engineVersion)) {
+                    version = fresh.clientVersion
+                    engineVersion = fresh.engineVersion
+                    continue
+                  }
+                }
+
+                // 401 会话恢复：续期一次并重发（并发共用单飞续期结果）；
+                // 续期成功尽量经宿主保存，保存失败也不能再花旧 refresh token。
+                if (res.status === 401 && !recovered401) {
+                  recovered401 = true
+                  try {
+                    const rt = auth.refreshToken || auth.refresh || auth.metadata?.refreshToken
+                    const next = rt ? await refreshOnce(rt, () => refreshImpl(auth)) : await refreshImpl(auth)
+                    auth = { ...auth, ...next }
+                    try {
+                      await _input?.client?.auth?.set?.({
+                        path: { id: PROVIDER },
+                        body: { ...next, type: "oauth" },
+                      })
+                    } catch {
+                      console.warn("freecode 续期成功，但未能保存登录信息。重启后可能需要重新登录。")
+                    }
+                    continue
+                  } catch {}
+                }
+
+                // 限速/过载重试：429 model_rate_limited、529 overloaded、503，
+                // 按服务端明示秒数（正文或 retry-after 头）等待，带抖动，最多 3 次；
+                // 额度耗尽类不重试（等了也没用）。
+                if ([429, 529, 503].includes(res.status) && attempt < 3 && !/quota|exhausted|daily_limit/i.test(text)) {
+                  const m = text.match(/Try again in (\d+) seconds?/)
+                  const hint = res.headers.get("retry-after")
+                  const secs = m ? Number(m[1]) : hint && Number.isFinite(Number(hint)) ? Number(hint) : null
+                  if (secs !== null) {
+                    const waitMs = Math.min(secs + 1, 45) * 1000 + Math.random() * 5000 * (attempt + 1)
+                    await new Promise((r) => setTimeout(r, waitMs))
+                    if (init?.signal?.aborted) {
+                      finish()
+                      return errorResponse(499, "请求已取消", "aborted")
+                    }
+                    continue
+                  }
+                }
+                break
               }
+            } catch (err) {
+              finish()
+              throw err
             }
-            break
-            }
+
             if (!res.ok) {
               const text = await res.text().catch(() => "")
+              finish()
               return errorResponse(res.status, text || `freecode HTTP ${res.status}`)
             }
-            if (body.stream === false) return collectCompletion(res.body, anthropicBody.model)
-            return new Response(translateStream(res.body, anthropicBody.model), {
+            turnTimer = setInterval(() => void notifyTurn("renew"), 45_000)
+            turnTimer.unref?.()
+            if (body.stream === false) {
+              try {
+                return await collectCompletion(res.body, anthropicBody.model)
+              } finally {
+                finish()
+              }
+            }
+            const stream = translateStream(res.body, anthropicBody.model).pipeThrough(
+              new TransformStream({
+                flush() {
+                  finish()
+                },
+              }),
+            )
+            return new Response(stream, {
               status: 200,
               headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
             })
@@ -977,8 +1167,32 @@ export const FreecodePlugin = async (_input, options) => {
 
     provider: {
       id: PROVIDER,
-      async models(provider) {
-        return { ...provider.models, ...BASE_MODELS }
+      async models(provider, { auth, signal } = {}) {
+        const models = { ...BASE_MODELS, ...provider?.models }
+        if (!authToken(auth) || !auth?.metadata?.dpopPrivateJwk) return models
+        try {
+          const res = await freecodeFetch(API_ORIGIN, MODELS_PATH, {
+            accessToken: authToken(auth),
+            dpopPrivateJwk: auth.metadata.dpopPrivateJwk,
+            version,
+            signal: signal ?? AbortSignal.timeout(8000),
+          })
+          if (!res.ok) return models
+          const catalog = await res.json().catch(() => null)
+          if (!Array.isArray(catalog?.models)) return models
+          for (const entry of catalog.models) {
+            const id = typeof entry?.id === "string" && entry.id.trim()
+            if (!id || id === "prototype" || Object.hasOwn(Object.prototype, id)) continue
+            const base = BASE_MODELS[id] ?? {
+              limit: { context: 200_000, output: 32_768 },
+              tool_call: true,
+              reasoning: true,
+            }
+            const label = typeof entry.label === "string" && entry.label.trim()
+            models[id] = { ...base, ...models[id], id, name: label || models[id]?.name || id }
+          }
+        } catch {}
+        return models
       },
     },
   }
@@ -994,4 +1208,6 @@ export const _internal = {
   generateDpopPrivateJwk,
   dpopProof,
   freecodeFetch,
+  syncVersion,
+  createQueue,
 }
