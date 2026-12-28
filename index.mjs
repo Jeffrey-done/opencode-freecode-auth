@@ -688,6 +688,7 @@ function translateStream(upstreamBody, model, collect, onUsage) {
   const toolIndexByBlock = new Map()
   let nextToolIndex = 0
   const collected = collect ? { text: "", reasoning: "", toolCalls: [] } : null
+  let emittedContent = false
 
   return new ReadableStream({
     async start(controller) {
@@ -756,12 +757,14 @@ function translateStream(upstreamBody, model, collect, onUsage) {
               } else if (ev.type === "content_block_delta") {
                 const d = ev.delta || {}
                 if (d.type === "text_delta" && d.text) {
+                  emittedContent = true
                   if (collected) collected.text += d.text
                   send(openaiChunk(model, { content: d.text }))
                 } else if (d.type === "thinking_delta" && d.thinking) {
                   if (collected) collected.reasoning += d.thinking
                   send(openaiChunk(model, { reasoning_content: d.thinking }))
                 } else if (d.type === "input_json_delta" && d.partial_json) {
+                  emittedContent = true
                   const toolIndex = toolIndexByBlock.get(ev.index) ?? 0
                   if (collected?.toolCalls[toolIndex])
                     collected.toolCalls[toolIndex].function.arguments += d.partial_json
@@ -784,6 +787,9 @@ function translateStream(upstreamBody, model, collect, onUsage) {
           }
         }
       } catch (err) {
+        // 还没输出正文就断连（ECONNRESET 等）：直接抛错让客户端整轮重试，
+        // 不要把错误塞进正文伪装成正常回复。已输出一半只能报错收尾。
+        if (!emittedContent && !collected) throw err
         send(openaiChunk(model, { content: `\n[freecode stream error: ${err?.message || err}]` }))
       } finally {
         clearInterval(heartbeat)
