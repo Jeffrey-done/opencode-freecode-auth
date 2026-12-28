@@ -27,7 +27,7 @@
   "main": "./index.mjs",
   "name": "opencode-freecode-auth",
   "type": "module",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Jeffrey-done/opencode-freecode-auth.git"

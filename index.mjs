@@ -615,7 +615,7 @@ function buildAnthropicBody(body) {
 
   const out = {
     model: BASE_MODELS[body.model] ? body.model : "free",
-    max_tokens: Math.min(Math.max(Number(body.max_tokens || body.max_completion_tokens || 8192), 1), 32_768),
+    max_tokens: Math.min(Math.max(Number(body.max_tokens || body.max_completion_tokens || 32_768), 1), 32_768), // 未指定时给满：思考 token 计入输出不下发，默认值太小会正文为空/截断（2026-12-28 实测）
     stream: true,
     messages: merged,
   }
@@ -925,6 +925,9 @@ export const FreecodePlugin = async (_input, options) => {
 
             const anthropicBody = buildAnthropicBody(body)
             let res
+            // 账号级限速 429 model_rate_limited：服务端明示等待秒数，自动等+重试最多 3 次（带抖动）
+            // （2026-12-28 实测：多端共用同一账号时突发请求会撞限速，隔几秒重试即通）
+            for (let attempt = 0; ; attempt++) {
             try {
               res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
                 method: "POST",
@@ -945,6 +948,18 @@ export const FreecodePlugin = async (_input, options) => {
               })
             } catch (err) {
               return errorResponse(502, `连不上 freecode: ${err?.message || err}`, "upstream_unreachable")
+            }
+            if (res.status === 429 && attempt < 3) {
+              const text = await res.clone().text().catch(() => "")
+              const m = text.match(/model_rate_limited/) && text.match(/Try again in (\d+) seconds?/)
+              if (m) {
+                const waitMs = Math.min(Number(m[1]) + 1, 45) * 1000 + Math.random() * 5000 * (attempt + 1) // 抖动防并发重试同刻再撞
+                await new Promise((r) => setTimeout(r, waitMs))
+                if (init?.signal?.aborted) return errorResponse(499, "请求已取消", "aborted")
+                continue
+              }
+            }
+            break
             }
             if (!res.ok) {
               const text = await res.text().catch(() => "")
