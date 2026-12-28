@@ -36,7 +36,7 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
-const DESKTOP_VERSION = "0.1.0-rc.2043"
+const DESKTOP_VERSION = "0.1.0-rc.2045"
 const ENGINE_VERSION = "2.5.1"
 const RELEASE_CHANNEL_URL = "https://releases.freecode.sh/native/desktop/channels/rc.json"
 const TURN_PATH = "/api/workspace/account-slots/turn"
@@ -689,6 +689,8 @@ function translateStream(upstreamBody, model, collect, onUsage) {
   let nextToolIndex = 0
   const collected = collect ? { text: "", reasoning: "", toolCalls: [] } : null
   let emittedContent = false
+  let sawMessageStop = false
+  let upstreamError = null
 
   return new ReadableStream({
     async start(controller) {
@@ -774,12 +776,16 @@ function translateStream(upstreamBody, model, collect, onUsage) {
                     }),
                   )
                 }
+              } else if (ev.type === "message_stop") {
+                sawMessageStop = true
               } else if (ev.type === "message_delta") {
                 stopReason = ev.delta?.stop_reason || stopReason
               } else if (ev.type === "error") {
+                upstreamError = new Error(ev.error?.message || ev.error?.type || "freecode upstream error")
+                if (!emittedContent && !collected) throw upstreamError
                 send(
                   openaiChunk(model, {
-                    content: `\n[freecode error: ${ev.error?.message || ev.error?.type || "unknown"}]`,
+                    content: `\n[freecode error: ${upstreamError.message}]`,
                   }),
                 )
               }
@@ -793,6 +799,12 @@ function translateStream(upstreamBody, model, collect, onUsage) {
         send(openaiChunk(model, { content: `\n[freecode stream error: ${err?.message || err}]` }))
       } finally {
         clearInterval(heartbeat)
+      }
+      if (!sawMessageStop && !upstreamError) {
+        if (!emittedContent && !collected) throw new Error("freecode 流提前结束（无 message_stop）")
+        if (!collected) {
+          send(openaiChunk(model, { content: "\n[freecode 流截断：未收到完整结束信号]" }))
+        }
       }
       const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens
       const usage = {
@@ -945,7 +957,7 @@ async function unwrapEnvelope(res) {
         await readUntilInner
         clearInterval(timer)
         if (!inner) {
-          controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: buffer || "freecode 信封流中断", type: "upstream_error" } })}\n\n`))
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({ type: "error", error: { message: buffer || "freecode 信封流中断", type: "upstream_error" } })}\n\n`))
           controller.close()
           return
         }
@@ -956,7 +968,7 @@ async function unwrapEnvelope(res) {
             if (done) break
             text += dec.decode(value, { stream: true })
           }
-          controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: text || `freecode HTTP ${inner.status}`, type: "upstream_error", code: inner.status } })}\n\n`))
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({ type: "error", error: { message: text || `freecode HTTP ${inner.status}`, type: "upstream_error", code: inner.status } })}\n\n`))
           controller.close()
           return
         }
@@ -1277,10 +1289,10 @@ export const FreecodePlugin = async (_input, options) => {
                       "x-freecode-ember-turn-id": "msg_" + crypto.randomUUID(),
                       "x-freecode-inference-progress": "1",
                       "accept-encoding": "identity",
-                      "x-freecode-resumable": "1",
-                      "x-freecode-resume-id": crypto.randomUUID(),
-                      "x-freecode-resume-protocol": "2",
-                      "x-freecode-resume-created-at": String(Date.now()),
+                      // 2026-12-29 rc.2045：带 resumable 头会被服务端以
+                      // Invalid resumable attempt payload 拒绝（payload 格式已变）；
+                      // 只带 inference-progress + ses_ conversation 实测直通 SSE。
+                      "x-freecode-attention": "watching",
                     },
                   })
                 } catch (err) {
@@ -1365,13 +1377,31 @@ export const FreecodePlugin = async (_input, options) => {
                 finish()
               }
             }
-            const stream = withKeepalive(translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u))).pipeThrough(
-              new TransformStream({
-                flush() {
+            // 资源回收不挂 flush（异常/取消不保证执行）：reader 包装器在
+            // 正常结束、读异常、下游取消三条路径都走幂等 finish()，
+            // 否则并发槽被永久占满（hollow 审查 P0）。
+            const innerStream = withKeepalive(translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u)))
+            const innerReader = innerStream.getReader()
+            const stream = new ReadableStream({
+              async pull(controller) {
+                try {
+                  const { done, value } = await innerReader.read()
+                  if (done) {
+                    finish()
+                    controller.close()
+                  } else {
+                    controller.enqueue(value)
+                  }
+                } catch (err) {
                   finish()
-                },
-              }),
-            )
+                  controller.error(err)
+                }
+              },
+              cancel(reason) {
+                finish()
+                return innerReader.cancel(reason).catch(() => {})
+              },
+            })
             return new Response(stream, {
               status: 200,
               headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
