@@ -358,7 +358,14 @@ async function startCallbackServer(expectedState) {
     settle = resolve
   })
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1")
+    let url
+    try {
+      url = new URL(req.url || "/", "http://127.0.0.1")
+    } catch {
+      res.writeHead(400)
+      res.end()
+      return
+    }
     if (url.pathname !== "/callback") {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
       res.end("Not found")
@@ -469,7 +476,7 @@ function deviceMethod(version, manual = false) {
               }
               const code = tokens?.error
               if (code === "slow_down") {
-                intervalMs = Math.min(intervalMs + 5000, 30000)
+                intervalMs = intervalMs + 5000
                 continue
               }
               if (code === "authorization_pending") continue
@@ -684,7 +691,7 @@ function mapStopReason(reason) {
 }
 
 // 把上游 Anthropic SSE 流翻译成 OpenAI chunk 流；collect 时同时攒整包
-function translateStream(upstreamBody, model, collect, onUsage) {
+function translateStream(upstreamBody, model, collect, onUsage, opts = {}) {
   const enc = new TextEncoder()
   const dec = new TextDecoder()
   let buffer = ""
@@ -701,6 +708,8 @@ function translateStream(upstreamBody, model, collect, onUsage) {
   const chunk = (delta, finishReason, usage) => openaiChunk(model, delta, finishReason, usage, chunkCtx)
   let sawMessageStop = false
   let upstreamError = null
+  let upstreamReader = null
+  let cancelled = false
 
   return new ReadableStream({
     async start(controller) {
@@ -726,10 +735,17 @@ function translateStream(upstreamBody, model, collect, onUsage) {
       }, 5_000)
       heartbeat.unref?.()
       const reader = upstreamBody.getReader()
+      upstreamReader = reader
       try {
         for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
+          // 上游 15 分钟无任何字节视为挂死，抛错收尾归还槽位
+          const { done, value } = await Promise.race([
+            reader.read(),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("freecode 上游 15 分钟无数据，判定挂死")), 900_000).unref?.(),
+            ),
+          ])
+          if (done || cancelled) break
           buffer += dec.decode(value, { stream: true })
           let idx
           while ((idx = buffer.search(/\r?\n\r?\n/)) >= 0) {
@@ -784,41 +800,43 @@ function translateStream(upstreamBody, model, collect, onUsage) {
                   if (toolIndex === undefined) continue
                   if (collected?.toolCalls[toolIndex])
                     collected.toolCalls[toolIndex].function.arguments += d.partial_json
-                  send(
-                    openaiChunk(model, {
-                      tool_calls: [{ index: toolIndex, function: { arguments: d.partial_json } }],
-                    }),
-                  )
+                  send(chunk({ tool_calls: [{ index: toolIndex, function: { arguments: d.partial_json } }] }))
                 }
               } else if (ev.type === "message_stop") {
                 sawMessageStop = true
+                break
               } else if (ev.type === "message_delta") {
                 stopReason = ev.delta?.stop_reason || stopReason
               } else if (ev.type === "error") {
                 upstreamError = new Error(ev.error?.message || ev.error?.type || "freecode upstream error")
-                if (!emittedContent && !collected) throw upstreamError
-                send(
-                  openaiChunk(model, {
-                    content: `\n[freecode error: ${upstreamError.message}]`,
-                  }),
-                )
+                throw upstreamError
               }
             }
           }
         }
       } catch (err) {
-        // 还没输出正文就断连（ECONNRESET 等）：直接抛错让客户端整轮重试，
-        // 不要把错误塞进正文伪装成正常回复。已输出一半只能报错收尾。
-        if (!emittedContent && !collected) throw err
-        send(chunk({ content: `\n[freecode stream error: ${err?.message || err}]` }))
+        upstreamError = upstreamError || err
       } finally {
         clearInterval(heartbeat)
       }
-      if (!sawMessageStop && !upstreamError) {
-        if (!emittedContent && !collected) throw new Error("freecode 流提前结束（无 message_stop）")
-        if (!collected) {
-          send(chunk({ content: "\n[freecode 流截断：未收到完整结束信号]" }))
+      if (cancelled) {
+        try { controller.close() } catch {}
+        return
+      }
+      if (!sawMessageStop && !upstreamError)
+        upstreamError = new Error("freecode 流提前结束（无 message_stop）")
+      if (upstreamError) {
+        // 失败不伪装成功：不发正常 finish_reason/[DONE]，不计成功用量。
+        // 非流式 reject 由上层转错误响应；流式发结构化 error 事件收尾。
+        if (collected) {
+          collect.reject(upstreamError)
+          try { controller.close() } catch {}
+          return
         }
+        if (!emittedContent) throw upstreamError
+        send(`data: ${JSON.stringify({ error: { message: upstreamError.message, type: "upstream_error" } })}\n\n`)
+        controller.close()
+        return
       }
       const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens
       const usage = {
@@ -828,7 +846,12 @@ function translateStream(upstreamBody, model, collect, onUsage) {
         ...(cacheReadTokens ? { prompt_tokens_details: { cached_tokens: cacheReadTokens } } : {}),
       }
       try { onUsage?.(usage) } catch {}
-      send(chunk({}, mapStopReason(stopReason), usage))
+      if (opts.includeUsage) {
+        send(chunk({}, mapStopReason(stopReason)))
+        send(`data: ${JSON.stringify({ id: chunkCtx.id, object: "chat.completion.chunk", created: chunkCtx.created, model, choices: [], usage })}\n\n`)
+      } else {
+        send(chunk({}, mapStopReason(stopReason), usage))
+      }
       send("data: [DONE]\n\n")
       if (collected) {
         collected.usage = usage
@@ -837,15 +860,21 @@ function translateStream(upstreamBody, model, collect, onUsage) {
       }
       controller.close()
     },
+    cancel() {
+      // 下游取消一路传到上游：停读、取消源 reader
+      cancelled = true
+      upstreamReader?.cancel().catch(() => {})
+    },
   })
 }
 
 async function collectCompletion(upstreamBody, model, onUsage) {
-  let resolve
-  const done = new Promise((r) => {
-    resolve = r
+  let resolve, reject
+  const done = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
   })
-  const stream = translateStream(upstreamBody, model, { resolve }, onUsage)
+  const stream = translateStream(upstreamBody, model, { resolve, reject }, onUsage)
   const reader = stream.getReader()
   for (;;) {
     const { done: finished } = await reader.read()
@@ -880,7 +909,10 @@ function statsFile() {
 }
 function readStats() {
   try {
-    return JSON.parse(fs.readFileSync(statsFile(), "utf8"))
+    const parsed = JSON.parse(fs.readFileSync(statsFile(), "utf8"))
+    if (!parsed || typeof parsed !== "object" || !parsed.days || typeof parsed.days !== "object")
+      return { days: {} }
+    return parsed
   } catch {
     return { days: {} }
   }
@@ -1243,6 +1275,8 @@ export const FreecodePlugin = async (_input, options) => {
                     ? new TextDecoder().decode(init.body)
                     : "{}"
               body = JSON.parse(raw)
+            if (!body || typeof body !== "object" || !Array.isArray(body.messages))
+              return errorResponse(400, "请求体须为含 messages 数组的 JSON", "invalid_request")
             } catch {
               return errorResponse(400, "请求体不是合法 JSON", "bad_request")
             }
@@ -1414,6 +1448,8 @@ export const FreecodePlugin = async (_input, options) => {
             if (body.stream === false) {
               try {
                 return await collectCompletion(res.body, anthropicBody.model, (u) => recordUsage(anthropicBody.model, u))
+              } catch (err) {
+                return errorResponse(502, `freecode 上游失败: ${err?.message || err}`, "upstream_error")
               } finally {
                 finish()
               }
@@ -1421,7 +1457,7 @@ export const FreecodePlugin = async (_input, options) => {
             // 资源回收不挂 flush（异常/取消不保证执行）：reader 包装器在
             // 正常结束、读异常、下游取消三条路径都走幂等 finish()，
             // 否则并发槽被永久占满（hollow 审查 P0）。
-            const innerStream = translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u))
+            const innerStream = translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u), { includeUsage: body.stream_options?.include_usage === true })
             const innerReader = innerStream.getReader()
             const stream = new ReadableStream({
               async pull(controller) {
