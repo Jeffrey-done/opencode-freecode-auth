@@ -676,11 +676,13 @@ function mapStopReason(reason) {
 }
 
 // 把上游 Anthropic SSE 流翻译成 OpenAI chunk 流；collect 时同时攒整包
-function translateStream(upstreamBody, model, collect) {
+function translateStream(upstreamBody, model, collect, onUsage) {
   const enc = new TextEncoder()
   const dec = new TextDecoder()
   let buffer = ""
   let inputTokens = 0
+      let cacheReadTokens = 0
+      let cacheCreationTokens = 0
   let outputTokens = 0
   let stopReason = "end_turn"
   const toolIndexByBlock = new Map()
@@ -711,8 +713,16 @@ function translateStream(upstreamBody, model, collect) {
               } catch {
                 continue
               }
+              const evUsage = ev.usage || ev.delta?.usage || ev.message?.usage
+              if (evUsage) {
+                if (Number.isFinite(evUsage.input_tokens)) inputTokens = evUsage.input_tokens
+                if (Number.isFinite(evUsage.output_tokens)) outputTokens = evUsage.output_tokens
+                if (Number.isFinite(evUsage.cache_read_input_tokens))
+                  cacheReadTokens = evUsage.cache_read_input_tokens
+                if (Number.isFinite(evUsage.cache_creation_input_tokens))
+                  cacheCreationTokens = evUsage.cache_creation_input_tokens
+              }
               if (ev.type === "message_start") {
-                inputTokens = ev.message?.usage?.input_tokens || 0
               } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
                 const toolIndex = nextToolIndex++
                 toolIndexByBlock.set(ev.index, toolIndex)
@@ -744,7 +754,6 @@ function translateStream(upstreamBody, model, collect) {
                 }
               } else if (ev.type === "message_delta") {
                 stopReason = ev.delta?.stop_reason || stopReason
-                outputTokens = ev.usage?.output_tokens ?? outputTokens
               } else if (ev.type === "error") {
                 send(
                   openaiChunk(model, {
@@ -758,11 +767,14 @@ function translateStream(upstreamBody, model, collect) {
       } catch (err) {
         send(openaiChunk(model, { content: `\n[freecode stream error: ${err?.message || err}]` }))
       }
+      const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens
       const usage = {
-        prompt_tokens: inputTokens,
+        prompt_tokens: promptTokens,
         completion_tokens: outputTokens,
-        total_tokens: inputTokens + outputTokens,
+        total_tokens: promptTokens + outputTokens,
+        ...(cacheReadTokens ? { prompt_tokens_details: { cached_tokens: cacheReadTokens } } : {}),
       }
+      try { onUsage?.(usage) } catch {}
       send(openaiChunk(model, {}, mapStopReason(stopReason), usage))
       send("data: [DONE]\n\n")
       if (collected) {
@@ -775,12 +787,12 @@ function translateStream(upstreamBody, model, collect) {
   })
 }
 
-async function collectCompletion(upstreamBody, model) {
+async function collectCompletion(upstreamBody, model, onUsage) {
   let resolve
   const done = new Promise((r) => {
     resolve = r
   })
-  const stream = translateStream(upstreamBody, model, { resolve })
+  const stream = translateStream(upstreamBody, model, { resolve }, onUsage)
   const reader = stream.getReader()
   for (;;) {
     const { done: finished } = await reader.read()
@@ -805,6 +817,40 @@ async function collectCompletion(upstreamBody, model) {
     }),
     { status: 200, headers: { "content-type": "application/json" } },
   )
+}
+
+// ---------------------------------------------------------------- 每日用量统计
+// 按本地日期累计输入/输出 token 与请求数，落盘 magpie 配置目录，
+// 方便查看每天跑了多少（usage() 里也会带今日汇总）。
+function statsFile() {
+  return path.join(os.homedir(), ".config", "magpie", "freecode-usage-stats.json")
+}
+function readStats() {
+  try {
+    return JSON.parse(fs.readFileSync(statsFile(), "utf8"))
+  } catch {
+    return { days: {} }
+  }
+}
+function todayKey(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+function recordUsage(model, usage) {
+  try {
+    const stats = readStats()
+    const day = (stats.days[todayKey()] ??= { input: 0, output: 0, total: 0, requests: 0, models: {} })
+    const m = (day.models[model] ??= { input: 0, output: 0, total: 0, requests: 0 })
+    for (const t of [day, m]) {
+      t.input += usage.prompt_tokens || 0
+      t.output += usage.completion_tokens || 0
+      t.total += usage.total_tokens || 0
+      t.requests += 1
+    }
+    fs.mkdirSync(path.dirname(statsFile()), { recursive: true })
+    const tmp = `${statsFile()}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(stats, null, 2), { mode: 0o600 })
+    fs.renameSync(tmp, statsFile())
+  } catch {}
 }
 
 // ---------------------------------------------------------------- 版本自愈 / 队列 / 单飞
@@ -980,6 +1026,9 @@ export const FreecodePlugin = async (_input, options) => {
           user: auth?.metadata?.email || undefined,
           windows,
         }
+        const todayStats = readStats().days[todayKey()]
+        if (todayStats)
+          out.today = { input: todayStats.input, output: todayStats.output, total: todayStats.total, requests: todayStats.requests }
         const daily = windows.find((w) => w.span === 86400)
         if (daily && daily.used >= 90) out.warning = `每日免费额度已用 ${daily.used}%，接近上限`
         return out
@@ -1144,12 +1193,12 @@ export const FreecodePlugin = async (_input, options) => {
             turnTimer.unref?.()
             if (body.stream === false) {
               try {
-                return await collectCompletion(res.body, anthropicBody.model)
+                return await collectCompletion(res.body, anthropicBody.model, (u) => recordUsage(anthropicBody.model, u))
               } finally {
                 finish()
               }
             }
-            const stream = translateStream(res.body, anthropicBody.model).pipeThrough(
+            const stream = translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u)).pipeThrough(
               new TransformStream({
                 flush() {
                   finish()
