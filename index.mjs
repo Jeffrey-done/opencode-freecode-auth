@@ -745,7 +745,7 @@ function translateStream(upstreamBody, model, collect, onUsage, opts = {}) {
               setTimeout(() => reject(new Error("freecode 上游 15 分钟无数据，判定挂死")), 900_000).unref?.(),
             ),
           ])
-          if (done || cancelled) break
+          if (done || cancelled || sawMessageStop) break
           buffer += dec.decode(value, { stream: true })
           let idx
           while ((idx = buffer.search(/\r?\n\r?\n/)) >= 0) {
@@ -821,6 +821,7 @@ function translateStream(upstreamBody, model, collect, onUsage, opts = {}) {
       }
       if (cancelled) {
         try { controller.close() } catch {}
+        opts.onDone?.()
         return
       }
       if (!sawMessageStop && !upstreamError)
@@ -836,6 +837,7 @@ function translateStream(upstreamBody, model, collect, onUsage, opts = {}) {
         if (!emittedContent) throw upstreamError
         send(`data: ${JSON.stringify({ error: { message: upstreamError.message, type: "upstream_error" } })}\n\n`)
         controller.close()
+        opts.onDone?.()
         return
       }
       const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens
@@ -853,6 +855,7 @@ function translateStream(upstreamBody, model, collect, onUsage, opts = {}) {
         send(chunk({}, mapStopReason(stopReason), usage))
       }
       send("data: [DONE]\n\n")
+      opts.onDone?.()
       if (collected) {
         collected.usage = usage
         collected.finishReason = mapStopReason(stopReason)
@@ -1029,8 +1032,17 @@ async function unwrapEnvelope(res) {
         try { controller.enqueue(enc.encode(": keepalive\n\n")) } catch {}
       }, 15_000)
       try {
-        await readUntilInner
+        const gotInner = await Promise.race([
+          readUntilInner.then(() => true),
+          new Promise((r) => setTimeout(() => r(false), 600_000).unref?.()),
+        ])
         clearInterval(timer)
+        if (!gotInner) {
+          reader.cancel().catch(() => {})
+          controller.enqueue(enc.encode(`data: ${JSON.stringify({ type: "error", error: { message: "freecode 排队超过 10 分钟无响应", type: "upstream_error" } })}\n\n`))
+          controller.close()
+          return
+        }
         if (!inner) {
           controller.enqueue(enc.encode(`data: ${JSON.stringify({ type: "error", error: { message: buffer || "freecode 信封流中断", type: "upstream_error" } })}\n\n`))
           controller.close()
@@ -1485,7 +1497,7 @@ export const FreecodePlugin = async (_input, options) => {
             // 资源回收不挂 flush（异常/取消不保证执行）：reader 包装器在
             // 正常结束、读异常、下游取消三条路径都走幂等 finish()，
             // 否则并发槽被永久占满（hollow 审查 P0）。
-            const innerStream = translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u), { includeUsage: body.stream_options?.include_usage === true })
+            const innerStream = translateStream(res.body, anthropicBody.model, undefined, (u) => recordUsage(anthropicBody.model, u), { includeUsage: body.stream_options?.include_usage === true, onDone: () => finish() })
             const innerReader = innerStream.getReader()
             const stream = new ReadableStream({
               async pull(controller) {
