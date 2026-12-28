@@ -437,8 +437,8 @@ function deviceMethod(version, manual = false) {
       return {
         url: flow.verification_uri_complete || flow.verification_uri,
         instructions: manual
-          ? `复制上面的链接，到你想用的浏览器/账号里打开，确认设备码 ${flow.user_code} 后点 connect this computer。插件不会自动打开浏览器。`
-          : `打开链接登录 freecode，并输入设备码 ${flow.user_code}。`,
+          ? `复制上面的链接，到你想用的浏览器/账号里打开，确认设备码 ${flow.user_code} 后点 connect this computer。插件不会自动打开浏览器。注意：从未登录过 freecode 的新账号，必须先在 freecode.sh 网页端登录并完成首次设置（建个项目发一条提示词），否则授权页会报 not authorized。老账号直接授权即可。`
+          : `打开链接登录 freecode，并输入设备码 ${flow.user_code}。注意：从未登录过 freecode 的新账号，必须先在 freecode.sh 网页端登录并完成首次设置（建个项目发一条提示词），否则授权页会报 not authorized。老账号直接授权即可。`,
         method: "auto",
         // opened: true = magpie 不要自动打开浏览器，用户自己复制链接选账号
         ...(manual ? { opened: true } : {}),
@@ -513,7 +513,7 @@ function oauthMethod(version) {
       }).toString()
       return {
         url: url.toString(),
-        instructions: "在浏览器里完成 freecode 登录（Google 或 GitHub），结束后会自动回到 magpie。",
+        instructions: "在浏览器里完成 freecode 登录（Google 或 GitHub），结束后会自动回到 magpie。注意：从未登录过 freecode 的新账号，必须先在 freecode.sh 网页端登录并完成首次设置（建个项目发一条提示词），否则授权页会报 not authorized。老账号直接授权即可。",
         method: "auto",
         async callback() {
           try {
