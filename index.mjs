@@ -905,13 +905,40 @@ async function collectCompletion(upstreamBody, model, onUsage) {
 // 按本地日期累计输入/输出 token 与请求数，落盘 magpie 配置目录，
 // 方便查看每天跑了多少（usage() 里也会带今日汇总）。
 function statsFile() {
-  return path.join(os.homedir(), ".config", "magpie", "freecode-usage-stats.json")
+  return path.join(os.homedir(), ".config", "magpie", `freecode-usage-stats.${process.pid}.json`)
+}
+function allStatsFiles() {
+  const dir = path.join(os.homedir(), ".config", "magpie")
+  try {
+    return fs.readdirSync(dir)
+      .filter((f) => /^freecode-usage-stats(\.\d+)?\.json$/.test(f))
+      .map((f) => path.join(dir, f))
+  } catch {
+    return []
+  }
 }
 function readStats() {
+  const merged = { days: {} }
+  for (const file of allStatsFiles()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
+      if (!parsed?.days || typeof parsed.days !== "object") continue
+      for (const [day, d] of Object.entries(parsed.days)) {
+        const target = (merged.days[day] ??= { input: 0, output: 0, total: 0, requests: 0, models: {} })
+        for (const k of ["input", "output", "total", "requests"]) target[k] += d?.[k] || 0
+        for (const [model, m] of Object.entries(d?.models || {})) {
+          const tm = (target.models[model] ??= { input: 0, output: 0, total: 0, requests: 0 })
+          for (const k of ["input", "output", "total", "requests"]) tm[k] += m?.[k] || 0
+        }
+      }
+    } catch {}
+  }
+  return merged
+}
+function readOwnStats() {
   try {
     const parsed = JSON.parse(fs.readFileSync(statsFile(), "utf8"))
-    if (!parsed || typeof parsed !== "object" || !parsed.days || typeof parsed.days !== "object")
-      return { days: {} }
+    if (!parsed?.days || typeof parsed.days !== "object") return { days: {} }
     return parsed
   } catch {
     return { days: {} }
@@ -922,7 +949,7 @@ function todayKey(d = new Date()) {
 }
 function recordUsage(model, usage) {
   try {
-    const stats = readStats()
+    const stats = readOwnStats()
     const day = (stats.days[todayKey()] ??= { input: 0, output: 0, total: 0, requests: 0, models: {} })
     const m = (day.models[model] ??= { input: 0, output: 0, total: 0, requests: 0 })
     for (const t of [day, m]) {
@@ -975,7 +1002,7 @@ async function unwrapEnvelope(res) {
   let envelopeTimer
   const winner = await Promise.race([
     readUntilInner.then(() => "inner"),
-    new Promise((r) => { envelopeTimer = setTimeout(() => r("timeout"), 25_000) }),
+    new Promise((r) => { envelopeTimer = setTimeout(() => r("timeout"), 180_000) }),
   ])
   clearTimeout(envelopeTimer)
   if (winner === "inner") {
@@ -1364,7 +1391,7 @@ export const FreecodePlugin = async (_input, options) => {
                 }
                 res = await unwrapEnvelope(res)
                 if (res.ok) break
-                const text = await res.clone().text().catch(() => "")
+                const text = (await res.clone().text().catch(() => "")).slice(0, 8192)
 
                 // 版本门自愈：409 client_update_required / 403 desktop_client_required
                 // 时拉官方最新桌面版号，更新版本头后重试一次（借鉴 nircikt/magpie-freecode）。
@@ -1416,6 +1443,7 @@ export const FreecodePlugin = async (_input, options) => {
                       if (Number.isFinite(when)) secs = Math.max(0, Math.ceil((when - Date.now()) / 1000))
                     }
                   }
+                  if (secs === null && res.status !== 429) secs = 5 * (rateRetries + 1)
                   // 服务端要求等待超过 60 秒就不提前打回去，直接把限速返回客户端
                   if (secs !== null && secs <= 60) {
                     rateRetries++
