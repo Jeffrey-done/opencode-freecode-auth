@@ -691,8 +691,27 @@ function translateStream(upstreamBody, model, collect, onUsage) {
 
   return new ReadableStream({
     async start(controller) {
-      const send = (s) => controller.enqueue(enc.encode(s))
+      let lastSendAt = Date.now()
+      const send = (s) => {
+        lastSendAt = Date.now()
+        controller.enqueue(enc.encode(s))
+      }
       send(openaiChunk(model, { role: "assistant", content: "" }))
+      // 心跳思考点：服务端思考期不下发事件，界面看起来像卡死。
+      // 空闲超 15 秒发一个 reasoning 点，让用户能看出还活着、等了多久。
+      const startedAt = Date.now()
+      let heartbeatCount = 0
+      const heartbeat = setInterval(() => {
+        if (Date.now() - lastSendAt < 15_000) return
+        heartbeatCount++
+        const waited = Math.round((Date.now() - startedAt) / 1000)
+        try {
+          send(openaiChunk(model, {
+            reasoning_content: heartbeatCount === 1 ? `思考中（服务端不下发思考过程，已等待 ${waited} 秒）` : "·",
+          }))
+        } catch {}
+      }, 5_000)
+      heartbeat.unref?.()
       const reader = upstreamBody.getReader()
       try {
         for (;;) {
@@ -766,6 +785,8 @@ function translateStream(upstreamBody, model, collect, onUsage) {
         }
       } catch (err) {
         send(openaiChunk(model, { content: `\n[freecode stream error: ${err?.message || err}]` }))
+      } finally {
+        clearInterval(heartbeat)
       }
       const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens
       const usage = {
