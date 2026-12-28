@@ -36,7 +36,7 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
-const DESKTOP_VERSION = "0.1.0-rc.2042"
+const DESKTOP_VERSION = "0.1.0-rc.2043"
 const ENGINE_VERSION = "2.5.1"
 const RELEASE_CHANNEL_URL = "https://releases.freecode.sh/native/desktop/channels/rc.json"
 const TURN_PATH = "/api/workspace/account-slots/turn"
@@ -853,6 +853,52 @@ function recordUsage(model, usage) {
   } catch {}
 }
 
+// ---------------------------------------------------------------- 推理信封拆包
+// 2026-12-28 rc.2043 起服务端新门：推理必须走桌面端 resumable +
+// inference-progress 协议，且 conversation 须为 ses_freecode_chat_<32hex>
+// 格式，否则 403 desktop_client_required。响应是信封行格式：
+// {"queued":bool} 若干行、{"status":N,"headers":[[k,v],...]} 一行，
+// 其后才是真正的 SSE / 错误 JSON 正文。
+async function unwrapEnvelope(res) {
+  const ct = res.headers.get("content-type") || ""
+  if (!ct.includes("inference-progress") || !res.body) return res
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let buffer = ""
+  let inner = null
+  while (!inner) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += dec.decode(value, { stream: true })
+    let idx
+    while ((idx = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, idx).trim()
+      buffer = buffer.slice(idx + 1)
+      if (!line) continue
+      let j
+      try { j = JSON.parse(line) } catch { continue }
+      if (typeof j.status === "number") { inner = j; break }
+      // queued 行忽略
+    }
+  }
+  if (!inner) return new Response(buffer, { status: 502 })
+  const headers = new Headers(inner.headers || [])
+  const rest = new ReadableStream({
+    start(controller) {
+      if (buffer) controller.enqueue(new TextEncoder().encode(buffer))
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read()
+      if (done) controller.close()
+      else controller.enqueue(value)
+    },
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
+  })
+  return new Response(rest, { status: inner.status, headers })
+}
+
 // ---------------------------------------------------------------- 版本自愈 / 队列 / 单飞
 // 桌面版迭代很快，写死版本号迟早被服务端新门（409 client_update_required /
 // 403 desktop_client_required）拦下。遇门时从官方 release channel 拉最新
@@ -1037,7 +1083,7 @@ export const FreecodePlugin = async (_input, options) => {
       async loader(getAuth) {
         const initial = await getAuth()
         if (!authToken(initial)) return {}
-        const conversationId = crypto.randomUUID()
+        const conversationId = "ses_freecode_chat_" + crypto.randomUUID().replace(/-/g, "")
         const conversationCreatedAt = String(Date.now())
         return {
           baseURL: API_ORIGIN,
@@ -1106,7 +1152,7 @@ export const FreecodePlugin = async (_input, options) => {
                     version,
                     signal: init?.signal,
                     headers: {
-                      accept: "text/event-stream",
+                      accept: "application/json",
                       // 2026-12-27 服务端新门 desktop_client_required：推理请求须带桌面端引擎 UA
                       // （opencode/latest/<engine>/cli），FreeCode/<version> UA 会被拒。实测仅此头决定放行。
                       "user-agent": `opencode/latest/${engineVersion}/cli`,
@@ -1115,12 +1161,21 @@ export const FreecodePlugin = async (_input, options) => {
                       "x-freecode-conversation": conversationId,
                       "x-freecode-conversation-created-at": conversationCreatedAt,
                       "x-freecode-account-turn": turn,
+                      "x-freecode-ember-fallback-v1": "1",
+                      "x-freecode-ember-turn-id": "msg_" + crypto.randomUUID(),
+                      "x-freecode-inference-progress": "1",
+                      "accept-encoding": "identity",
+                      "x-freecode-resumable": "1",
+                      "x-freecode-resume-id": crypto.randomUUID(),
+                      "x-freecode-resume-protocol": "2",
+                      "x-freecode-resume-created-at": String(Date.now()),
                     },
                   })
                 } catch (err) {
                   finish()
                   return errorResponse(502, `连不上 freecode: ${err?.message || err}`, "upstream_unreachable")
                 }
+                res = await unwrapEnvelope(res)
                 if (res.ok) break
                 const text = await res.clone().text().catch(() => "")
 
