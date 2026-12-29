@@ -26,6 +26,7 @@ import os from "node:os"
 import path from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import zlib from "node:zlib"
 
 const execFileAsync = promisify(execFile)
 
@@ -296,7 +297,7 @@ async function dpopProof(privateJwk, method, url, accessToken) {
 }
 
 // 带身份头 + DPoP 的请求；accessToken 为空时只带 proof（换票用）
-async function freecodeFetch(origin, pathName, { method = "GET", form, body, accessToken, dpopPrivateJwk, headers, signal, version } = {}) {
+async function freecodeFetch(origin, pathName, { method = "GET", form, body, rawBody, accessToken, dpopPrivateJwk, headers, signal, version } = {}) {
   const url = `${origin}${pathName}`
   const finalHeaders = {
     accept: "application/json",
@@ -304,13 +305,13 @@ async function freecodeFetch(origin, pathName, { method = "GET", form, body, acc
     ...headers,
   }
   if (form) finalHeaders["content-type"] = "application/x-www-form-urlencoded"
-  if (body !== undefined) finalHeaders["content-type"] = "application/json"
+  if (body !== undefined || rawBody !== undefined) finalHeaders["content-type"] = "application/json"
   if (accessToken) finalHeaders.authorization = `DPoP ${accessToken}`
   if (dpopPrivateJwk) finalHeaders.dpop = await dpopProof(dpopPrivateJwk, method, url, accessToken)
   return fetch(url, {
     method,
     headers: finalHeaders,
-    body: form ? new URLSearchParams(form).toString() : body !== undefined ? JSON.stringify(body) : undefined,
+    body: form ? new URLSearchParams(form).toString() : rawBody !== undefined ? rawBody : body !== undefined ? JSON.stringify(body) : undefined,
     signal,
     redirect: "error",
   })
@@ -1393,6 +1394,7 @@ export const FreecodePlugin = async (_input, options) => {
                       // Invalid resumable attempt payload 拒绝（payload 格式已变）；
                       // 只带 inference-progress + ses_ conversation 实测直通 SSE。
                       "x-freecode-attention": "watching",
+                      "x-freecode-resumable": "1",
                     },
                   })
                 } catch (err) {
