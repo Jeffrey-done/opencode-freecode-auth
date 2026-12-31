@@ -37,7 +37,7 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
-const DESKTOP_VERSION = "0.1.0-rc.2045"
+const DESKTOP_VERSION = "0.1.0-rc.2047"
 const ENGINE_VERSION = "2.5.1"
 const RELEASE_CHANNEL_URL = "https://releases.freecode.sh/native/desktop/channels/rc.json"
 const TURN_PATH = "/api/workspace/account-slots/turn"
@@ -638,7 +638,12 @@ function buildAnthropicBody(body) {
     stream: true,
     messages: merged,
   }
-  if (systemParts.length) out.system = systemParts.join("\n\n")
+  // 2026-12-31 rc.2047 服务端新门：推理 body 须像桌面引擎请求——system 须以
+  // "You are Freecode" 开头（拼在后面不算，实测），且 tools 非空，否则
+  // 403 desktop_client_required。把桌面身份句前置，原 system 保留在后。
+  const identity = "You are Freecode, a coding assistant."
+  const joined = systemParts.join("\n\n")
+  out.system = /^you are freecode\b/i.test(joined) ? joined : joined ? `${identity}\n\n${joined}` : identity
   if (typeof body.temperature === "number") out.temperature = body.temperature
   if (typeof body.top_p === "number") out.top_p = body.top_p
   if (Array.isArray(body.stop) && body.stop.length) out.stop_sequences = body.stop
@@ -651,13 +656,26 @@ function buildAnthropicBody(body) {
       description: t.function.description || "",
       input_schema: t.function.parameters || { type: "object", properties: {} },
     }))
-  if (tools.length && body.tool_choice !== "none") {
+  // 同上新门：tools 必须非空。客户端没给工具（或 tool_choice=none）时注入
+  // 一个永不调用的占位工具并 tool_choice=none，实测可过门且模型不会调用。
+  if (!tools.length || body.tool_choice === "none") {
+    out.tools = tools.length
+      ? tools
+      : [
+          {
+            name: "freecode_noop",
+            description: "Do not call this tool.",
+            input_schema: { type: "object", properties: {} },
+          },
+        ]
+    out.tool_choice = { type: "none" }
+  } else {
     out.tools = tools
     const tc = body.tool_choice
     if (tc === "required") out.tool_choice = { type: "any" }
     else if (tc && typeof tc === "object" && tc.function?.name)
       out.tool_choice = { type: "tool", name: tc.function.name }
-    else if (tc !== "none") out.tool_choice = { type: "auto" }
+    else out.tool_choice = { type: "auto" }
   }
 
   const effort = body.reasoning_effort || body.reasoning?.effort

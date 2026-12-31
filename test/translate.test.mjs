@@ -19,7 +19,7 @@ const body = _internal.buildAnthropicBody({
   tools: [{ type: "function", function: { name: "read", description: "read file", parameters: { type: "object" } } }],
 })
 assert.equal(body.model, "free")
-assert.equal(body.system, "be brief")
+assert.equal(body.system, "You are Freecode, a coding assistant.\n\nbe brief")
 assert.equal(body.messages[0].role, "user")
 assert.equal(body.messages[1].content[0].type, "tool_use")
 assert.deepEqual(body.messages[1].content[0].input, { path: "a.txt" })
@@ -27,6 +27,15 @@ assert.deepEqual(body.messages[1].content[0].input, { path: "a.txt" })
 assert.equal(body.messages[2].content[0].type, "tool_result")
 assert.equal(body.messages[2].content[1].text, "thanks")
 assert.equal(body.tools[0].input_schema.type, "object")
+
+// rc.2047 新门：无 system / 无 tools 时注入桌面身份句与占位工具
+const bare = _internal.buildAnthropicBody({
+  model: "free",
+  messages: [{ role: "user", content: "hi" }],
+})
+assert.equal(bare.system, "You are Freecode, a coding assistant.")
+assert.equal(bare.tools[0].name, "freecode_noop")
+assert.deepEqual(bare.tool_choice, { type: "none" })
 
 // Anthropic SSE -> OpenAI chunks
 const sse = [
