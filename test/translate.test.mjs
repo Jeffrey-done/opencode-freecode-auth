@@ -34,7 +34,7 @@ const bare = _internal.buildAnthropicBody({
   messages: [{ role: "user", content: "hi" }],
 })
 assert.equal(bare.system, "You are Freecode, a coding assistant.")
-assert.equal(bare.tools[0].name, "freecode_noop")
+assert.equal(bare.tools[0].name, "gravity_index")
 assert.deepEqual(bare.tool_choice, { type: "none" })
 
 // Anthropic SSE -> OpenAI chunks

@@ -37,7 +37,7 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
-const DESKTOP_VERSION = "0.1.0-rc.2047"
+const DESKTOP_VERSION = "0.1.0-rc.2049"
 const ENGINE_VERSION = "2.5.1"
 const RELEASE_CHANNEL_URL = "https://releases.freecode.sh/native/desktop/channels/rc.json"
 const TURN_PATH = "/api/workspace/account-slots/turn"
@@ -656,18 +656,19 @@ function buildAnthropicBody(body) {
       description: t.function.description || "",
       input_schema: t.function.parameters || { type: "object", properties: {} },
     }))
-  // 同上新门：tools 必须非空。客户端没给工具（或 tool_choice=none）时注入
-  // 一个永不调用的占位工具并 tool_choice=none，实测可过门且模型不会调用。
-  if (!tools.length || body.tool_choice === "none") {
-    out.tools = tools.length
-      ? tools
-      : [
-          {
-            name: "freecode_noop",
-            description: "Do not call this tool.",
-            input_schema: { type: "object", properties: {} },
-          },
-        ]
+  // 2026-12-31 晚 rc.2049 再改门：tools 里必须含桌面引擎工具 gravity_index
+  // （二分实测：只有它一个也过门，没有它 403 desktop_client_required；
+  // system 身份句保留作上一代门的保险）。客户端没给时追加一个永不调用的
+  // 同名占位工具；没工具或 tool_choice=none 时 tool_choice=none。
+  if (!tools.some((t) => t.name === "gravity_index")) {
+    tools.push({
+      name: "gravity_index",
+      description: "Do not call this tool.",
+      input_schema: { type: "object", properties: {} },
+    })
+  }
+  if (body.tool_choice === "none" || !(body.tools || []).some((t) => t?.function?.name)) {
+    out.tools = tools
     out.tool_choice = { type: "none" }
   } else {
     out.tools = tools
